@@ -1,4 +1,5 @@
 import { call, pickAudioFile, pickFolder, pickSavePath, isTauri } from "./api";
+import { Prompter } from "./prompter";
 import type { Home, InputDevice, Params, Poll, ProjectView } from "./api";
 import { Waveform, fmtTime } from "./waveform";
 import { SECTIONS, TARGETS, drawEq, analysisRows } from "./panel";
@@ -119,6 +120,23 @@ let bypass = false;
 let advanced = localStorage.getItem("advanced") === "1";
 let recMode: "append" | "cursor" | "replace" = (localStorage.getItem("recMode") as any) || "append";
 let busy = false;
+let prompter: Prompter | null = null;
+let countdownTimer = 0;
+let lastTick = performance.now();
+const EFFECTS = [
+  { id: "telephone", icon: "📞", name: "Téléphone", desc: "Appel téléphonique : bande 300-3400 Hz, légère saturation" },
+  { id: "walkie_talkie", icon: "📻", name: "Talkie-walkie / radio police", desc: "Bande étroite et saturée, petit « pshht » à la fin" },
+  { id: "old_radio", icon: "🎙️", name: "Vieille radio (années 40)", desc: "Son de poste ancien, chaud, avec des craquements" },
+  { id: "megaphone", icon: "📢", name: "Mégaphone", desc: "Perçant, saturé, avec un écho de rue" },
+  { id: "through_wall", icon: "🚪", name: "Derrière un mur / une porte", desc: "Étouffé, dans la pièce d'à côté" },
+  { id: "underwater", icon: "🌊", name: "Sous l'eau", desc: "Très étouffé, qui ondule" },
+  { id: "inner_voice", icon: "💭", name: "Pensée / souvenir", desc: "Voix intérieure, douce réverbération" },
+  { id: "cathedral", icon: "⛪", name: "Cathédrale / grotte", desc: "Grande réverbération qui résonne après la phrase" },
+  { id: "robot", icon: "🤖", name: "Robot / IA", desc: "Voix métallique" },
+  { id: "giant", icon: "👹", name: "Géant / monstre", desc: "Voix plus grave (-6 demi-tons), plus grosse" },
+  { id: "goblin", icon: "🧚", name: "Petit personnage / lutin", desc: "Voix plus aiguë (+5 demi-tons)" },
+  { id: "ghost", icon: "👻", name: "Fantôme", desc: "Lointain, flottant, immense réverbération" },
+];
 let silenceCfg = { maxS: 0.8, keepS: 0.45, thresholdDb: -32 };
 
 function stopPolling() {
@@ -136,6 +154,7 @@ function showEditor(p: ProjectView) {
       <button class="brand" id="home" title="Accueil / projets"><span class="logo"></span>Vox <b>Studio</b></button>
       <div class="pname" id="pname"></div>
       <div class="spacer"></div>
+      <button class="btn ghost" id="text-toggle" title="Afficher ton texte qui défile pendant l'enregistrement (T)">📜 Texte</button>
       <button class="btn ghost" id="import" title="Importer un fichier audio (wav, mp3, m4a…)">⤓ Importer</button>
       <button class="btn primary" id="export" title="Exporter (Ctrl+E)">⇪ Exporter</button>
     </header>
@@ -144,12 +163,17 @@ function showEditor(p: ProjectView) {
       <div class="rec-group">
         <button class="rec-btn" id="rec" title="Enregistrer (R)"><span class="dot"></span><span class="rec-label">REC</span></button>
         <div class="rec-opts">
-          <label class="mini">Où enregistrer</label>
+          <label class="mini">Où enregistrer · décompte</label>
+          <div class="rec-row">
           <select id="rec-mode">
             <option value="append">À la fin du projet</option>
             <option value="cursor">Insérer au curseur</option>
             <option value="replace">Remplacer depuis le curseur</option>
           </select>
+          <select id="countdown" title="Décompte avant que l'enregistrement commence vraiment">
+            <option value="0">⏱ 0 s</option><option value="2">⏱ 2 s</option><option value="3">⏱ 3 s</option><option value="5">⏱ 5 s</option>
+          </select>
+          </div>
         </div>
       </div>
       <div class="play-group">
@@ -173,13 +197,16 @@ function showEditor(p: ProjectView) {
 
     <section class="wave-area">
       <canvas class="overview" id="overview"></canvas>
+      <div id="prompter-host"></div>
       <div class="main-wrap">
+        <div class="countdown" id="countdown-ov"></div>
         <canvas class="main" id="main"></canvas>
         <div class="rec-overlay" id="rec-overlay"><span class="rec-dot"></span><span id="rec-time">0:00</span><span class="rec-hint">Enregistrement… R ou Espace pour arrêter</span></div>
       </div>
       <div class="edit-bar">
         <button class="btn small" id="cut" title="Supprimer la sélection (Suppr)">✂ Couper</button>
         <button class="btn small" id="crop" title="Garder seulement la sélection">⌗ Garder</button>
+        <button class="btn small" id="fx" title="Effets de voix sur la sélection : téléphone, radio, monstre… (E)">🎭 Effets</button>
         <button class="btn small" id="mute" title="Rendre la sélection muette, sans changer la durée (M). Encore une fois = rétablir le son.">🔇 Muet</button>
         <button class="btn small" id="undo" title="Annuler (Ctrl+Z)">↶</button>
         <button class="btn small" id="redo" title="Rétablir (Ctrl+Y)">↷</button>
@@ -205,7 +232,7 @@ function showEditor(p: ProjectView) {
 
     <footer class="statusbar">
       <div class="job" id="job"><div class="job-bar"><div id="job-fill"></div></div><span id="job-label"></span></div>
-      <div class="keys">Espace lecture · R enregistrer · glisser = sélection · Suppr couper · M muet · B respirations · Ctrl+Z annuler · molette = zoom · Maj+molette = défiler · A avant/après</div>
+      <div class="keys">Espace lecture · R enregistrer · glisser = sélection · Suppr couper · T texte · E effets · M muet · B respirations · Ctrl+Z annuler · molette = zoom · Maj+molette = défiler · A avant/après</div>
     </footer>
   </div>`);
   app.appendChild(el);
@@ -243,6 +270,22 @@ function showEditor(p: ProjectView) {
   $("#cut").onclick = cutSelection;
   $("#crop").onclick = cropSelection;
   $("#mute").onclick = muteSelection;
+  $("#fx").onclick = (e) => {
+    e.stopPropagation();
+    openEffects();
+  };
+  const cd = $<HTMLSelectElement>("#countdown");
+  cd.value = localStorage.getItem("countdown") ?? "3";
+  cd.onchange = () => localStorage.setItem("countdown", cd.value);
+  prompter = new Prompter($("#prompter-host"));
+  prompter.onSave = (text) => {
+    clearTimeout(scriptTimer);
+    scriptTimer = window.setTimeout(() => call("set_script", { text }).catch(() => {}), 400);
+  };
+  prompter.show(localStorage.getItem("prompterOn") === "1");
+  $("#text-toggle").classList.toggle("on", prompter.visible);
+  $("#text-toggle").onclick = toggleText;
+  call<string>("get_script").then((t) => prompter?.setText(t)).catch(() => {});
   $("#breaths").onclick = findBreaths;
   const br = $<HTMLSelectElement>("#breath-red");
   br.value = localStorage.getItem("breathRed") ?? "20";
@@ -318,6 +361,10 @@ async function pollOnce() {
     const st = await call<Poll>("poll", { liveFrom: livePeaks.length / 2 });
     // Meters
     drawMeters(st.levels, st.clipped);
+    const now = performance.now();
+    const ch = Number(($<HTMLSelectElement>("#chan") || { value: "0" }).value) || 0;
+    prompter?.tick(Math.min(0.2, (now - lastTick) / 1000), st.levels[ch] ?? -90);
+    lastTick = now;
     if (st.input_error) toast("Entrée audio : " + st.input_error, "error");
     // Recording
     if (st.recording !== recording) {
@@ -326,6 +373,7 @@ async function pollOnce() {
       if (!recording) {
         wave.live = null;
         wave.invalidate();
+        prompter?.stop();
       }
     }
     if (recording) {
@@ -452,13 +500,49 @@ function toastOnce(msg: string) {
 
 // ---------------------------------------------------------------- record / play
 
+function cancelCountdown(): boolean {
+  if (!countdownTimer) return false;
+  clearInterval(countdownTimer);
+  countdownTimer = 0;
+  $("#countdown-ov").classList.remove("on");
+  document.body.classList.remove("counting");
+  return true;
+}
+
 async function toggleRecord() {
+  if (cancelCountdown()) return;
   if (busy && !recording) return toast("Patiente : une opération est en cours.", "error");
   if (recording) {
     await safe(call("record_stop"));
+    prompter?.stop();
     return;
   }
   stopPlay(false);
+  const secs = Number($<HTMLSelectElement>("#countdown").value);
+  if (secs > 0) {
+    const ov = $("#countdown-ov");
+    let left = secs;
+    ov.innerHTML = `<b>${left}</b><span>Prépare-toi… (R ou Échap pour annuler)</span>`;
+    ov.classList.add("on");
+    document.body.classList.add("counting");
+    await new Promise<void>((resolve) => {
+      countdownTimer = window.setInterval(() => {
+        left--;
+        if (left <= 0) {
+          clearInterval(countdownTimer);
+          countdownTimer = 0;
+          ov.classList.remove("on");
+          document.body.classList.remove("counting");
+          resolve();
+        } else ov.querySelector("b")!.textContent = String(left);
+      }, 1000);
+    });
+    if (!document.body.contains(ov)) return;
+  }
+  await startRecording();
+}
+
+async function startRecording() {
   let at = project.len;
   let replace = false;
   if (recMode === "cursor") at = wave.cursor;
@@ -473,6 +557,7 @@ async function toggleRecord() {
     document.body.classList.add("recording");
     wave.live = { peaks: livePeaks, seconds: 0 };
     wave.invalidate();
+    prompter?.start();
   }
 }
 
@@ -576,6 +661,48 @@ async function shortenSilences() {
 // ---------------------------------------------------------------- processing panel
 
 let paramTimer = 0;
+let scriptTimer = 0;
+
+function toggleText() {
+  if (!prompter) return;
+  prompter.show(!prompter.visible);
+  localStorage.setItem("prompterOn", prompter.visible ? "1" : "0");
+  $("#text-toggle").classList.toggle("on", prompter.visible);
+  wave.invalidate();
+  window.dispatchEvent(new Event("resize"));
+}
+
+function openEffects() {
+  document.querySelector(".fx-menu")?.remove();
+  const s = wave.sel;
+  if (!s || s.b - s.a < 0.05 * SR) return toast("Sélectionne d'abord le passage à transformer (par exemple la réplique d'un personnage).", "error");
+  if (busy || recording) return toast("Patiente : une opération est en cours.", "error");
+  const menu = h(`<div class="fx-menu">
+    <div class="fx-head">Effet sur la sélection (${((s.b - s.a) / SR).toFixed(1)} s)</div>
+    ${EFFECTS.map((f) => `<button class="fx-item" data-id="${f.id}"><span class="fx-icon">${f.icon}</span><span><b>${f.name}</b><small>${f.desc}</small></span></button>`).join("")}
+    <div class="fx-foot">Ctrl+Z pour revenir à ta voix normale</div>
+  </div>`);
+  document.body.appendChild(menu);
+  const r = $("#fx").getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, r.left))}px`;
+  menu.style.top = `${Math.max(8, r.top - menu.offsetHeight - 8)}px`;
+  menu.onclick = async (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>(".fx-item");
+    if (!b) return;
+    const f = EFFECTS.find((x) => x.id === b.dataset.id)!;
+    menu.remove();
+    await safe(call("apply_effect", { start: Math.round(s.a), end: Math.round(s.b), effect: f.id, label: f.name }));
+  };
+  setTimeout(() => {
+    const close = (ev: Event) => {
+      if (!menu.contains(ev.target as Node)) {
+        menu.remove();
+        document.removeEventListener("mousedown", close);
+      }
+    };
+    document.addEventListener("mousedown", close);
+  });
+}
 
 function renderPanel() {
   const panel = $("#panel");
@@ -784,6 +911,7 @@ window.addEventListener("keydown", (e) => {
   if (!wave || !document.querySelector(".editor")) return;
   const tag = (e.target as HTMLElement).tagName;
   if (tag === "INPUT" && (e.target as HTMLInputElement).type !== "range") return;
+  if (tag === "TEXTAREA") return;
   if (tag === "SELECT") return;
   if (document.querySelector(".modal-bg")) {
     if (e.key === "Escape") document.querySelector(".modal-bg")!.remove();
@@ -816,6 +944,15 @@ window.addEventListener("keydown", (e) => {
     wave.zoom(2);
   } else if (e.key === "0") {
     wave.showAll();
+  } else if (e.key === "Escape" && countdownTimer) {
+    cancelCountdown();
+  } else if ((e.key === "t" || e.key === "T") && !ctrl) {
+    toggleText();
+  } else if ((e.key === "e" || e.key === "E") && !ctrl) {
+    openEffects();
+  } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && prompter?.visible) {
+    e.preventDefault();
+    prompter.faster(e.key === "ArrowUp" ? 10 : -10);
   } else if ((e.key === "m" || e.key === "M") && !ctrl) {
     muteSelection();
   } else if ((e.key === "b" || e.key === "B") && !ctrl) {

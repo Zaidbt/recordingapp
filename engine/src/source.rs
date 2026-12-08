@@ -28,6 +28,9 @@ pub struct SourceMeta {
     /// Settings the noise-print files were made with.
     #[serde(default)]
     pub nr_key: Option<String>,
+    /// Already processed audio (a voice effect): the noise print is not applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baked: bool,
 }
 
 pub struct Source {
@@ -103,7 +106,10 @@ impl Source {
     /// All files this source uses (for cleaning up unused ones).
     pub fn files(&self) -> Vec<String> {
         let m = &self.meta;
-        let mut v = vec![m.raw_file.clone(), m.clean_file.clone()];
+        let mut v = vec![m.raw_file.clone()];
+        if m.clean_file != m.raw_file {
+            v.push(m.clean_file.clone());
+        }
         v.extend(m.nr_file.clone());
         v.extend(m.nr_clean_file.clone());
         v

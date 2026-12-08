@@ -163,6 +163,16 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         Object.assign(params, a.params);
         revision++;
         return null;
+      case "get_script":
+        return (localStorage.getItem("mockScript") ?? "Il était une fois, dans un petit port de pêche, un vieil homme qui ne parlait jamais.\n\nChaque matin, il partait avant l'aube, seul sur sa barque, et revenait le soir sans un seul poisson. Les gens du village se moquaient de lui.\n\nMais un jour, il rapporta une boîte en bois, fermée par une serrure rouillée…") as T;
+      case "set_script":
+        localStorage.setItem("mockScript", a.text);
+        return null as T;
+      case "apply_effect":
+        gains.push([a.start, a.end, 0.5]);
+        message = `Effet « ${a.label} » appliqué.`;
+        revision++;
+        return null as T;
       case "toggle_mute":
         gains.push([a.start, a.end, 0]);
         revision++;

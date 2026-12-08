@@ -9,6 +9,7 @@ pub mod breath;
 pub mod chain;
 pub mod denoise;
 pub mod dsp;
+pub mod fx;
 pub mod io;
 pub mod noiseprint;
 pub mod project;

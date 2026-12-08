@@ -249,3 +249,38 @@ fn breaths_between_phrases_are_found() {
     let like = vox_engine::breath::find(&p.timeline, Some(truth[0]));
     assert!(truth.iter().all(|(a, b)| like.iter().any(|(s, e)| s < b && e > a)), "{like:?}");
 }
+
+#[test]
+fn voice_effect_replaces_selection_with_tail_and_undoes() {
+    use vox_engine::fx::Effect;
+    use vox_engine::project::render_effect;
+    let (dir, mut p) = project_with(10.0, 48_000);
+    let sr = 48_000usize;
+    let len = p.len();
+    // Telephone: same length, no tail.
+    let (to, y) = render_effect(&p.timeline, sr, 3 * sr, Effect::Telephone);
+    assert_eq!((to, y.len()), (3 * sr, 2 * sr));
+    p.insert_baked(sr, to, &y, "Téléphone").unwrap();
+    assert_eq!(p.len(), len, "an effect never changes the duration in the middle");
+    // Cathedral: the reverb rings over the next 3 s, still the same total length.
+    let (to, y) = render_effect(&p.timeline, 5 * sr, 6 * sr, Effect::Cathedral);
+    assert_eq!(to, 9 * sr);
+    assert_eq!(y.len(), 4 * sr);
+    p.insert_baked(5 * sr, to, &y, "Cathédrale").unwrap();
+    assert_eq!(p.len(), len);
+    // Effect audio is not touched again by the noise print.
+    p.learn_noise(None);
+    assert!(p.nr_plan().todo.iter().all(|s| !s.meta.baked));
+    p.save().unwrap();
+    drop(p);
+    let mut p = Project::open(dir.path()).unwrap();
+    assert_eq!(p.timeline.sources.values().filter(|s| s.meta.baked).count(), 2, "effects are saved");
+    assert_eq!(p.len(), len);
+    p.set_gain(0, sr, 0.5);
+    assert!(p.undo());
+    // Undo back to the voice without effects is possible within a session.
+    let mut q = p;
+    q.delete(sr, 2 * sr);
+    assert!(q.undo());
+    assert_eq!(q.len(), len);
+}

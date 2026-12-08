@@ -184,7 +184,7 @@ impl Project {
             .timeline
             .sources
             .values()
-            .filter(|s| s.meta.nr_key != key)
+            .filter(|s| !s.meta.baked && s.meta.nr_key != key)
             .cloned()
             .collect();
         NrPlan {
@@ -314,6 +314,37 @@ impl Project {
             let c = self.timeline.with_gains(ranges, gain);
             self.apply_clips(c, true);
         }
+    }
+
+    /// Replace [a, b) with already-processed audio (a voice effect, whose
+    /// reverb tail may run past `b`). One undo step.
+    pub fn insert_baked(&mut self, a: usize, b: usize, samples: &[f32], name: &str) -> Result<()> {
+        let id = self.reserve_id();
+        let dir = self.audio_dir();
+        let file = format!("fx_{id:04}.f32");
+        let mut w = F32Writer::create(&dir.join(&file))?;
+        w.write(samples)?;
+        w.finish()?;
+        let meta = SourceMeta {
+            id,
+            name: name.to_string(),
+            len: 0,
+            raw_file: file.clone(),
+            clean_file: file,
+            nr_file: None,
+            nr_clean_file: None,
+            nr_key: None,
+            baked: true,
+        };
+        let src = Arc::new(Source::open(&dir, meta)?);
+        let mut t = (*self.timeline).clone();
+        t.sources.insert(id, src.clone());
+        let mut clips = t.slice(0, a);
+        clips.push(Clip::new(id, 0, src.len()));
+        clips.extend(t.slice(b, t.len()));
+        self.timeline = Arc::new(t);
+        self.apply_clips(clips, true);
+        Ok(())
     }
 
     /// Keep only [a, b).
@@ -664,7 +695,7 @@ pub fn prepare_source(
         crate::denoise::denoise(x, &mut w, &mut |f| progress("Réduction de bruit (IA)", f))?;
         w.finish()?;
     }
-    let meta = SourceMeta { id, name: name.to_string(), len: 0, raw_file, clean_file, nr_file: None, nr_clean_file: None, nr_key: None };
+    let meta = SourceMeta { id, name: name.to_string(), len: 0, raw_file, clean_file, nr_file: None, nr_clean_file: None, nr_key: None, baked: false };
     Ok(PreparedSource { source: Source::open(audio_dir, meta)? })
 }
 
@@ -758,4 +789,30 @@ impl NrPlan {
         }
         Ok(out)
     }
+}
+
+/// Render a voice effect on the timeline range [a, b), plus its tail mixed
+/// over what follows. Returns (end of the replaced range, new audio).
+/// Works on the cleaned voice (AI denoise + noise print already applied).
+pub fn render_effect(tl: &Timeline, a: usize, b: usize, fx: crate::fx::Effect) -> (usize, Vec<f32>) {
+    let len = tl.len();
+    let b = b.min(len);
+    let tail = fx.tail();
+    let end = (b + tail).min(len);
+    let mut dry = vec![0f32; end - a];
+    let mut wet = vec![0f32; end - a];
+    tl.render(a, &mut dry, &mut wet);
+    let voice = b - a;
+    let mut x = vec![0f32; voice + tail];
+    x[..voice].copy_from_slice(&wet[..voice]);
+    crate::fx::apply(fx, &mut x, voice);
+    for i in voice..end - a {
+        x[i] += wet[i];
+    }
+    // Past the end of the project, the tail fades out naturally; trim silence.
+    if end == len {
+        let keep = x.iter().rposition(|v| v.abs() > 1e-4).map(|i| i + 1).unwrap_or(voice).max(end - a);
+        x.truncate(keep);
+    }
+    (end, x)
 }

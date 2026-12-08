@@ -702,6 +702,50 @@ fn find_breaths(app: State<App>, start: Option<usize>, end: Option<usize>, reduc
     })
 }
 
+/// The teleprompter text, saved next to the project.
+#[tauri::command]
+fn get_script(app: State<App>) -> R<String> {
+    let g = app.project.read();
+    let p = g.as_ref().ok_or("aucun projet")?;
+    Ok(std::fs::read_to_string(p.dir.join("script.txt")).unwrap_or_default())
+}
+
+#[tauri::command]
+fn set_script(app: State<App>, text: String) -> R<()> {
+    let g = app.project.read();
+    let p = g.as_ref().ok_or("aucun projet")?;
+    std::fs::write(p.dir.join("script.txt"), text).map_err(err)
+}
+
+/// Apply a voice effect (telephone, radio, giant…) to [start, end).
+#[tauri::command]
+fn apply_effect(app: State<App>, start: usize, end: usize, effect: vox_engine::fx::Effect, label: String) -> R<()> {
+    app.stop_player();
+    if end <= start + SR as usize / 20 {
+        return Err("Sélectionne d'abord le passage à transformer.".into());
+    }
+    let tl = {
+        let g = app.project.read();
+        g.as_ref().ok_or("aucun projet")?.timeline.clone()
+    };
+    let proj = app.project.clone();
+    let sched = GainsScheduler::from(&*app);
+    app.run_job("Effet de voix", move |prog| {
+        prog(&format!("Effet « {label} »"), 0.2);
+        let (to, samples) = vox_engine::project::render_effect(&tl, start, end, effect);
+        let mut g = proj.write();
+        let p = g.as_mut().ok_or("projet fermé")?;
+        if !Arc::ptr_eq(&p.timeline, &tl) {
+            return Err("le projet a changé pendant le calcul, relance l'effet.".into());
+        }
+        p.insert_baked(start, to, &samples, &label).map_err(err)?;
+        p.save().map_err(err)?;
+        drop(g);
+        sched.schedule(300);
+        Ok(format!("Effet « {label} » appliqué. Ctrl+Z pour revenir à ta voix normale."))
+    })
+}
+
 #[tauri::command]
 fn crop(app: State<App>, start: usize, end: usize) -> R<String> {
     edit(&app, |p| {
@@ -885,6 +929,9 @@ pub fn run() {
             learn_noise,
             toggle_mute,
             find_breaths,
+            apply_effect,
+            get_script,
+            set_script,
             apply_nr,
             delete_range,
             crop,
