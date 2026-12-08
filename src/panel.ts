@@ -23,8 +23,6 @@ export const SECTIONS: { title: string; icon: string; sliders: Slider[] }[] = [
     title: "Nettoyage",
     icon: "🧹",
     sliders: [
-      { key: "nr_db", label: "Retrait du bruit de fond (empreinte)", min: 0, max: 30, step: 1, fmt: (v) => (v === 0 ? "off" : `-${Math.round(v)} dB`), help: "Retire le bruit de ta pièce appris dans l'empreinte (souffle, ordi, frigo…), fréquence par fréquence. 12-18 dB = naturel, plus = plus propre.", heavy: true },
-      { key: "nr_sens", label: "Sensibilité de l'empreinte", min: 0, max: 12, step: 0.5, fmt: (v) => `${v.toFixed(1)} dB`, help: "Plus haut = retire aussi ce qui ressemble un peu plus fort au bruit. Trop haut = voix métallique.", advanced: true, heavy: true },
       { key: "denoise", label: "Réduction de bruit (IA)", min: 0, max: 1, step: 0.01, fmt: (v) => `${Math.round(v * 100)} %`, help: "Supprime ventilateur, clim, souffle, bruit de rue. 100 % = maximum." },
       { key: "breath_db", label: "Respirations & bruits entre phrases", min: 0, max: 24, step: 0.5, fmt: (v) => (v === 0 ? "off" : `-${v.toFixed(1)} dB`), help: "Baisse les respirations et le bruit de la pièce entre les phrases, sans les couper net." },
       { key: "gate_rel_db", label: "Seuil respirations", min: -50, max: -15, step: 0.5, fmt: (v) => `${v.toFixed(1)} dB`, help: "Plus haut = baisse aussi les sons faibles. Relatif au niveau de ta voix.", advanced: true },

@@ -1,6 +1,6 @@
 import { call, pickAudioFile, pickFolder, pickSavePath, isTauri } from "./api";
 import { Prompter } from "./prompter";
-import type { Home, InputDevice, Params, Poll, ProjectView } from "./api";
+import type { Home, InputDevice, NoiseView, Params, Poll, ProjectView } from "./api";
 import { Waveform, fmtTime } from "./waveform";
 import { SECTIONS, TARGETS, drawEq, analysisRows } from "./panel";
 
@@ -382,6 +382,8 @@ async function pollOnce() {
       wave.invalidate();
       $("#rec-time").textContent = fmtTime(st.rec_seconds * SR, 0);
     }
+    // Noise preview loops while its window is open
+    previewTick(st.playing);
     // Playback
     if (playing && !st.playing) {
       playing = false;
@@ -389,7 +391,7 @@ async function pollOnce() {
       $("#play").textContent = "▶";
       wave.invalidate();
     }
-    if (st.playing) {
+    if (st.playing && !previewMode) {
       wave.playPos = st.play_pos;
       wave.follow(st.play_pos);
       wave.invalidate();
@@ -397,6 +399,7 @@ async function pollOnce() {
     }
     // Background jobs
     const job = st.job;
+    if (busy !== !!job && project?.noise) setTimeout(renderPanel, 0);
     busy = !!job;
     document.body.classList.toggle("busy", busy);
     $("#job").classList.toggle("on", busy);
@@ -781,27 +784,196 @@ function renderPanel() {
 /** "Empreinte du bruit" card: learn the room noise on a selection, like FL Studio / Audacity. */
 function noiseCard(): HTMLElement {
   const n = project.noise;
-  const status = !n
-    ? "Pas encore d'empreinte."
-    : n.manual
-      ? `Empreinte apprise sur ta sélection (${n.seconds.toFixed(1)} s).`
-      : `Empreinte automatique (pauses, ${n.seconds.toFixed(1)} s).`;
+  const p = project.params;
+  const working = busy && /bruit/i.test($("#job-label")?.textContent ?? "");
+  let status: string;
+  if (!n) status = `<span class="ns-none">Aucun bruit appris pour l'instant.</span>`;
+  else if (working) status = `<span class="ns-work">⏳ Retrait du bruit en cours sur tout l'audio…</span>`;
+  else if (!n.applied) status = `<span class="ns-warn">⚠ Réglé mais pas encore appliqué.</span>`;
+  else if (p.nr_db <= 0) status = `<span class="ns-none">Bruit appris, réduction désactivée (0 dB).</span>`;
+  else status = `<span class="ns-ok">✔ Retiré sur tout l'audio : −${Math.round(p.nr_db)} dB, seuil ${p.nr_sens.toFixed(1)}</span>`;
+  const src = n ? (n.manual ? `appris sur ta sélection (${n.seconds.toFixed(1)} s)` : `appris automatiquement sur tes pauses`) : "";
   const card = h(`<div class="noise-card">
-    <div class="noise-title">🎯 Empreinte du bruit</div>
-    <div class="noise-sub">${status}${n && !n.applied ? " <b>Pas encore appliquée.</b>" : ""}</div>
-    <div class="noise-tip">Sélectionne 1 à 2 s où tu ne parles pas (juste le bruit de la pièce), puis clique :</div>
+    <div class="noise-title">🎯 Bruit de fond (empreinte)</div>
+    <div class="noise-sub">${status}</div>
+    ${src ? `<div class="noise-tip">Bruit ${src}. Il s'applique aussi à tes prochains enregistrements de ce projet.</div>` : ""}
+    <div class="noise-tip">1. Sélectionne 1 à 3 s où tu ne parles pas · 2. Apprends · 3. Règle en écoutant · 4. Applique.</div>
     <div class="noise-btns">
-      <button class="btn small" id="nr-learn">Apprendre le bruit (sélection)</button>
-      ${n && !n.applied ? `<button class="btn ghost small" id="nr-apply">Appliquer</button>` : n?.manual ? `<button class="btn ghost small" id="nr-auto">Revenir à l'auto</button>` : ""}
+      <button class="btn small" id="nr-learn">🎯 Apprendre le bruit (sélection)</button>
+      ${n ? `<button class="btn ghost small" id="nr-open">⚙ Réglages & écoute</button>` : ""}
+      ${n && !n.applied && !working ? `<button class="btn ghost small" id="nr-apply">Appliquer</button>` : ""}
     </div>
   </div>`);
   $("#nr-learn", card).onclick = learnNoise;
+  const op = card.querySelector<HTMLButtonElement>("#nr-open");
+  if (op) op.onclick = () => openNoiseDialog();
   const ap = card.querySelector<HTMLButtonElement>("#nr-apply");
   if (ap) ap.onclick = () => safe(call("apply_nr"));
-  const au = card.querySelector<HTMLButtonElement>("#nr-auto");
-  if (au) au.onclick = () => safe(call("learn_noise", { start: null, end: null }).then((m) => toast(m as string)));
   updateNoiseButton(card);
   return card;
+}
+
+let previewMode: string | null = null;
+let previewStarted = 0;
+let previewArgs: { mode: string; at: number; nrDb: number; sens: number } | null = null;
+
+async function startPreview(mode: string, at: number, nrDb: number, sens: number) {
+  previewArgs = { mode, at, nrDb, sens };
+  const ok = await safe(call("noise_preview", { mode, at: Math.round(at), nrDb, sens }));
+  if (ok !== undefined) {
+    previewMode = mode;
+    previewStarted = performance.now();
+    document.querySelectorAll<HTMLElement>(".nd-play").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
+  }
+}
+
+async function stopPreview() {
+  previewMode = null;
+  previewArgs = null;
+  document.querySelectorAll<HTMLElement>(".nd-play").forEach((b) => b.classList.remove("on"));
+  await call("stop").catch(() => {});
+}
+
+/** Called by the poll loop: loop the preview excerpt. */
+function previewTick(playingNow: boolean) {
+  if (previewMode && !document.querySelector(".modal.nd")) {
+    stopPreview();
+    return;
+  }
+  if (previewMode && previewArgs && !playingNow && performance.now() - previewStarted > 800) {
+    const a = previewArgs;
+    startPreview(a.mode, a.at, a.nrDb, a.sens);
+  }
+}
+
+function drawNoise(cv: HTMLCanvasElement, v: NoiseView, sens: number) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = (cv.width = cv.clientWidth * dpr);
+  const H = (cv.height = cv.clientHeight * dpr);
+  const g = cv.getContext("2d")!;
+  g.fillStyle = "#121419";
+  g.fillRect(0, 0, W, H);
+  const thr = v.peak_db.map((d) => d + sens - 5);
+  const hi = Math.max(...thr) + 8;
+  const lo = Math.min(...v.mean_db) - 6;
+  const x = (f: number) => (Math.log(f / 40) / Math.log(500)) * W;
+  const y = (d: number) => ((hi - d) / (hi - lo)) * (H - 18 * dpr);
+  g.font = `${10 * dpr}px system-ui, sans-serif`;
+  g.fillStyle = "#596070";
+  g.strokeStyle = "#20242c";
+  for (const f of [100, 200, 500, 1000, 2000, 5000, 10000]) {
+    g.beginPath();
+    g.moveTo(x(f), 0);
+    g.lineTo(x(f), H - 16 * dpr);
+    g.stroke();
+    g.fillText(f >= 1000 ? `${f / 1000}k` : `${f}`, x(f) + 3 * dpr, H - 4 * dpr);
+  }
+  const path = (d: number[]) => {
+    g.beginPath();
+    v.freqs.forEach((f, i) => (i ? g.lineTo(x(f), y(d[i])) : g.moveTo(x(f), y(d[i]))));
+  };
+  // Zone removed: everything under the threshold line.
+  path(thr);
+  g.lineTo(W, H - 16 * dpr);
+  g.lineTo(0, H - 16 * dpr);
+  g.closePath();
+  g.fillStyle = "rgba(255,138,61,0.10)";
+  g.fill();
+  // Learned noise (average, filled) and its peaks.
+  path(v.mean_db);
+  g.lineTo(W, H - 16 * dpr);
+  g.lineTo(0, H - 16 * dpr);
+  g.closePath();
+  g.fillStyle = "rgba(150,160,180,0.35)";
+  g.fill();
+  path(v.peak_db);
+  g.strokeStyle = "rgba(190,200,215,0.7)";
+  g.lineWidth = 1 * dpr;
+  g.stroke();
+  path(thr);
+  g.strokeStyle = "#ff8a3d";
+  g.lineWidth = 2 * dpr;
+  g.stroke();
+}
+
+async function openNoiseDialog() {
+  const v = await safe(call<NoiseView | null>("noise_view"));
+  if (!v) return toast("Apprends d'abord le bruit : sélectionne 1 à 3 s sans voix, puis « Apprendre le bruit ».", "error");
+  document.querySelector(".modal-bg")?.remove();
+  let nr = v.nr_db > 0 ? v.nr_db : 24;
+  let sens = v.sens;
+  const at = Math.round(Math.min(wave.cursor, Math.max(0, project.len - 12 * SR)));
+  const modal = h(`<div class="modal-bg"><div class="modal nd">
+    <h2>🎯 Réduction du bruit de fond</h2>
+    <div class="nd-sub">Bruit ${v.manual ? `appris sur ta sélection (${v.seconds.toFixed(1)} s)` : "appris automatiquement sur tes pauses"}.
+      Les réglages s'appliquent à <b>tout l'audio</b> du projet, et aux prochains enregistrements.</div>
+    <canvas class="nd-spec" id="nd-spec"></canvas>
+    <div class="nd-legend"><span class="lg mean"></span>Bruit appris <span class="lg peak"></span>Ses pics <span class="lg thr"></span>Seuil : tout ce qui est sous la ligne orange est retiré</div>
+    <div class="nd-slider">
+      <div class="slabel"><span>Intensité de la réduction</span><span class="sval" id="nd-nr-v"></span></div>
+      <input type="range" id="nd-nr" min="0" max="40" step="1" value="${nr}" />
+      <div class="nd-help">De combien le bruit est baissé. 20-30 dB = très propre, 40 dB = silence presque total.</div>
+    </div>
+    <div class="nd-slider">
+      <div class="slabel"><span>Seuil</span><span class="sval" id="nd-sens-v"></span></div>
+      <input type="range" id="nd-sens" min="0" max="12" step="0.5" value="${sens}" />
+      <div class="nd-help">Plus haut = retire aussi les bruits plus forts (« tch », souffle). Trop haut = les fins de mots s'étouffent.</div>
+    </div>
+    <div class="nd-listen">
+      <span class="nd-lbl">Écouter 12 s à partir du curseur (${fmtTime(at, 0)}) :</span>
+      <button class="btn small nd-play" data-mode="before">▶ Avant</button>
+      <button class="btn small nd-play" data-mode="after">▶ Après</button>
+      <button class="btn small nd-play" data-mode="removed">▶ Bruit retiré</button>
+      <button class="btn small ghost" id="nd-stop">■</button>
+    </div>
+    <div class="nd-help">Astuce : dans <b>« Bruit retiré »</b> tu ne dois entendre que du souffle. Si tu entends ta voix, baisse le seuil.</div>
+    <div class="modal-actions">
+      <button class="btn ghost small" id="nd-reset">Valeurs conseillées</button>
+      <div class="spacer"></div>
+      <button class="btn ghost" id="nd-close">Fermer</button>
+      <button class="btn primary" id="nd-apply">✔ Appliquer à tout l'audio</button>
+    </div>
+  </div></div>`);
+  document.body.appendChild(modal);
+  const cv = $<HTMLCanvasElement>("#nd-spec", modal);
+  const nrIn = $<HTMLInputElement>("#nd-nr", modal);
+  const sensIn = $<HTMLInputElement>("#nd-sens", modal);
+  const paint = () => {
+    $("#nd-nr-v", modal).textContent = nr === 0 ? "off" : `−${nr} dB`;
+    $("#nd-sens-v", modal).textContent = `${sens.toFixed(1)} dB`;
+    for (const [inp, lo, hi] of [[nrIn, 0, 40], [sensIn, 0, 12]] as const) inp.style.setProperty("--f", `${((Number(inp.value) - lo) / (hi - lo)) * 100}%`);
+    drawNoise(cv, v, sens);
+  };
+  requestAnimationFrame(paint);
+  let t = 0;
+  const changed = () => {
+    nr = Number(nrIn.value);
+    sens = Number(sensIn.value);
+    paint();
+    clearTimeout(t);
+    if (previewMode && previewMode !== "before") t = window.setTimeout(() => startPreview(previewMode!, at, nr, sens), 250);
+  };
+  nrIn.oninput = changed;
+  sensIn.oninput = changed;
+  modal.querySelectorAll<HTMLElement>(".nd-play").forEach((b) => (b.onclick = () => startPreview(b.dataset.mode!, at, nr, sens)));
+  $("#nd-stop", modal).onclick = stopPreview;
+  $("#nd-reset", modal).onclick = () => {
+    nrIn.value = "24";
+    sensIn.value = "6";
+    changed();
+  };
+  const close = async () => {
+    await stopPreview();
+    modal.remove();
+  };
+  $("#nd-close", modal).onclick = close;
+  modal.onclick = (e) => {
+    if (e.target === modal) close();
+  };
+  $("#nd-apply", modal).onclick = async () => {
+    await close();
+    await safe(call("apply_noise", { nrDb: nr, sens }));
+  };
 }
 
 function updateNoiseButton(root: ParentNode = document) {
@@ -817,8 +989,12 @@ async function learnNoise() {
   const s = wave.sel;
   if (!s) return toast("Sélectionne d'abord un passage sans voix.", "error");
   if (busy || recording) return toast("Patiente : une opération est en cours.", "error");
-  const msg = await safe(call<string>("learn_noise", { start: Math.round(s.a), end: Math.round(s.b) }));
-  if (msg) toast(msg);
+  const msg = await safe(call<string>("learn_noise", { start: Math.round(s.a), end: Math.round(s.b), apply: false }));
+  if (msg) {
+    toast(msg + " Règle-le en l'écoutant, puis applique.");
+    await refreshProject();
+    openNoiseDialog();
+  }
 }
 
 function updatePanelInfo() {

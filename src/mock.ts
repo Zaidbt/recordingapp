@@ -163,6 +163,24 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         Object.assign(params, a.params);
         revision++;
         return null;
+      case "noise_view": {
+        if (!noise) return null as T;
+        const freqs = Array.from({ length: 160 }, (_, i) => 40 * Math.pow(500, i / 159));
+        const mean = freqs.map((f) => -95 + 12 * Math.exp(-Math.pow(Math.log(f / 120), 2)) - 6 * Math.log10(f / 40) + (Math.abs(f - 50) < 8 ? 15 : 0));
+        return { freqs, mean_db: mean, peak_db: mean.map((d) => d + 6), seconds: noise.seconds, manual: noise.manual, nr_db: params.nr_db, sens: params.nr_sens, applied: noise.applied, locked: true } as T;
+      }
+      case "noise_preview":
+        playing = true;
+        playStart = performance.now();
+        playFrom = 0;
+        return null as T;
+      case "apply_noise":
+        params.nr_db = a.nrDb;
+        params.nr_sens = a.sens;
+        if (noise) noise.applied = true;
+        message = "Bruit de fond retiré sur tout l'audio ✔";
+        revision++;
+        return null as T;
       case "get_script":
         return (localStorage.getItem("mockScript") ?? "Il était une fois, dans un petit port de pêche, un vieil homme qui ne parlait jamais.\n\nChaque matin, il partait avant l'aube, seul sur sa barque, et revenait le soir sans un seul poisson. Les gens du village se moquaient de lui.\n\nMais un jour, il rapporta une boîte en bois, fermée par une serrure rouillée…") as T;
       case "set_script":
@@ -188,7 +206,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         noise = { seconds: a.start == null ? 9.4 : (a.end - a.start) / SR, manual: a.start != null, applied: true };
         if (params.nr_db === 0) params.nr_db = 14;
         revision++;
-        return (a.start == null ? "Bruit appris automatiquement sur les pauses." : "Bruit appris sur ta sélection. Retrait en cours…") as T;
+        return (a.start == null ? "Bruit appris automatiquement sur les pauses." : "Bruit appris sur ta sélection.") as T;
       case "apply_nr":
         if (noise) noise.applied = true;
         revision++;

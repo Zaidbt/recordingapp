@@ -284,3 +284,17 @@ fn voice_effect_replaces_selection_with_tail_and_undoes() {
     assert!(q.undo());
     assert_eq!(q.len(), len);
 }
+
+#[test]
+fn auto_keeps_the_users_noise_settings() {
+    let (_dir, mut p) = project_with(8.0, 48_000);
+    p.auto();
+    assert!(p.learn_noise(Some((48_000 * 28 / 10, 48_000 * 39 / 10))));
+    p.params.nr_db = 30.0;
+    p.params.nr_sens = 12.0;
+    p.nr_locked = true;
+    // A new take with Auto on re-runs auto(): the user's choice must survive.
+    p.auto();
+    assert_eq!((p.params.nr_db, p.params.nr_sens), (30.0, 12.0));
+    assert!(p.noise_profile.as_ref().unwrap().manual, "the learned print is kept");
+}

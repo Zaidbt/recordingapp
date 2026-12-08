@@ -92,6 +92,18 @@ export interface NoiseInfo {
   applied: boolean;
 }
 
+export interface NoiseView {
+  freqs: number[];
+  mean_db: number[];
+  peak_db: number[];
+  seconds: number;
+  manual: boolean;
+  nr_db: number;
+  sens: number;
+  applied: boolean;
+  locked: boolean;
+}
+
 export interface Job {
   label: string;
   progress: number;

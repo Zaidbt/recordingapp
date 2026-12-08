@@ -201,8 +201,12 @@ fn load_project(app: &App, p: Project) -> R<ProjectView> {
     app.stop_player();
     app.sync_live(&p);
     let needs_gains = !p.loudness_valid && !p.is_empty();
+    let needs_nr = !p.nr_plan().is_empty();
     *app.project.write() = Some(p);
-    if needs_gains {
+    if needs_nr {
+        // Noise-print files missing or made by an older version: rebuild them.
+        let _ = start_nr_job(app, "Bruit de fond mis à jour ✔");
+    } else if needs_gains {
         app.schedule_gains(0);
     }
     app.bump();
@@ -498,7 +502,7 @@ fn play(app: State<App>, from: usize, to: Option<usize>) -> R<()> {
     }
     let from = if from >= tl.len() { 0 } else { from };
     let to = to.unwrap_or(tl.len());
-    let p = Player::start(tl, from, to, app.live.clone()).map_err(err)?;
+    let p = Player::start(tl, from, to, app.live.clone(), None).map_err(err)?;
     *app.player.lock() = Some(p);
     Ok(())
 }
@@ -525,6 +529,9 @@ fn set_params(app: State<App>, params: Params, manual: bool) -> R<()> {
         let mut g = app.project.write();
         let p = g.as_mut().ok_or("aucun projet")?;
         nr_changed = p.params.nr_db != params.nr_db || p.params.nr_sens != params.nr_sens;
+        if nr_changed && manual {
+            p.nr_locked = true;
+        }
         p.params = params;
         if manual {
             p.auto_enabled = false;
@@ -555,7 +562,7 @@ fn start_nr_job(app: &App, done: &'static str) -> R<()> {
 /// Learn the room noise on [start, end) (a passage without voice), or
 /// automatically on the pauses when no range is given, then remove it.
 #[tauri::command]
-fn learn_noise(app: State<App>, start: Option<usize>, end: Option<usize>) -> R<String> {
+fn learn_noise(app: State<App>, start: Option<usize>, end: Option<usize>, apply: Option<bool>) -> R<String> {
     app.stop_player();
     let range = match (start, end) {
         (Some(a), Some(b)) if b > a => Some((a, b)),
@@ -575,15 +582,164 @@ fn learn_noise(app: State<App>, start: Option<usize>, end: Option<usize>) -> R<S
         p.save().map_err(err)?;
         let secs = p.noise_profile.as_ref().map(|n| n.seconds).unwrap_or(0.0);
         if range.is_some() {
-            format!("Bruit appris sur ta sélection ({secs:.1} s). Retrait en cours…")
+            format!("Bruit appris sur ta sélection ({secs:.1} s).")
         } else {
             format!("Bruit appris automatiquement sur les pauses ({secs:.1} s).")
         }
     };
     app.sync_live(app.project.read().as_ref().unwrap());
-    start_nr_job(&app, "Bruit de fond retiré ✔")?;
+    if apply.unwrap_or(true) {
+        start_nr_job(&app, "Bruit de fond retiré sur tout l'audio ✔")?;
+    }
     app.bump();
     Ok(msg)
+}
+
+/// What the noise-reduction window draws: the learned noise per frequency.
+#[derive(Serialize)]
+struct NoiseView {
+    /// Frequencies (Hz) of the points, log-spaced 40 Hz - 20 kHz.
+    freqs: Vec<f32>,
+    /// Average noise level (dB) and its peaks (95th percentile, dB).
+    mean_db: Vec<f32>,
+    peak_db: Vec<f32>,
+    seconds: f32,
+    manual: bool,
+    nr_db: f32,
+    sens: f32,
+    applied: bool,
+    locked: bool,
+}
+
+#[tauri::command]
+fn noise_view(app: State<App>) -> R<Option<NoiseView>> {
+    let g = app.project.read();
+    let p = g.as_ref().ok_or("aucun projet")?;
+    let Some(prof) = p.noise_profile.as_ref() else { return Ok(None) };
+    use vox_engine::noiseprint::{BINS, N};
+    let pts = 160;
+    let to_db = |v: &[f32], f: f32| {
+        let k = ((f / SR as f32 * N as f32).round() as usize).clamp(1, BINS - 1);
+        // Average a few bins around (smoother curve).
+        let lo = k.saturating_sub(k / 20).max(1);
+        let hi = (k + k / 20).min(BINS - 1);
+        let m = v[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32;
+        10.0 * (m + 1e-20).log10()
+    };
+    let freqs: Vec<f32> = (0..pts).map(|i| 40.0 * (500f32).powf(i as f32 / (pts - 1) as f32)).collect();
+    let peak_src = if prof.p95.len() == BINS { &prof.p95 } else { &prof.power };
+    Ok(Some(NoiseView {
+        mean_db: freqs.iter().map(|&f| to_db(&prof.power, f)).collect(),
+        peak_db: freqs.iter().map(|&f| to_db(peak_src, f)).collect(),
+        freqs,
+        seconds: prof.seconds,
+        manual: prof.manual,
+        nr_db: p.params.nr_db,
+        sens: p.params.nr_sens,
+        applied: p.nr_plan().is_empty(),
+        locked: p.nr_locked,
+    }))
+}
+
+/// Listen to 12 s from `at` with the given settings, without applying them:
+/// mode "before" (no noise print), "after", or "removed" (only what would be
+/// taken out: you should hear no voice in it).
+#[tauri::command]
+fn noise_preview(app: State<App>, mode: String, at: usize, nr_db: f32, sens: f32) -> R<()> {
+    app.stop_player();
+    let (tl, prof, dir) = {
+        let g = app.project.read();
+        let p = g.as_ref().ok_or("aucun projet")?;
+        (p.timeline.clone(), p.noise_profile.clone().ok_or("apprends d'abord le bruit")?, p.audio_dir())
+    };
+    let len = tl.len();
+    if len == 0 {
+        return Err("Rien à écouter.".into());
+    }
+    let sr = SR as usize;
+    let want = 12 * sr;
+    let a = at.min(len.saturating_sub(want));
+    let pre = a.min(sr / 2); // lead-in so the reduction is settled
+    let n = (a + want).min(len) - (a - pre);
+    let mut raw = vec![0f32; n];
+    let mut clean = vec![0f32; n];
+    tl.render_base(a - pre, &mut raw, &mut clean);
+    use vox_engine::noiseprint::reduce_vec;
+    let (dry, wet) = if mode == "before" {
+        (raw.clone(), clean.clone())
+    } else {
+        (reduce_vec(&raw, &prof.thresholds(false, sens), nr_db), reduce_vec(&clean, &prof.thresholds(true, sens), nr_db))
+    };
+    let cut = |v: &[f32]| v[pre..].to_vec();
+    let (raw, clean, dry, wet) = (cut(&raw), cut(&clean), cut(&dry), cut(&wet));
+    let n = raw.len();
+    let (r_raw, r_clean, r_dry, r_wet, bypass) = if mode == "removed" {
+        let res: Vec<f32> = raw.iter().zip(&dry).map(|(x, y)| x - y).collect();
+        (res.clone(), res.clone(), res.clone(), res, Some(true))
+    } else {
+        (raw, clean, dry, wet, None)
+    };
+    // Write the excerpt as a temporary source (nr_* files are cleaned up later).
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let k = COUNT.fetch_add(1, Ordering::Relaxed);
+    let name = |what: &str| format!("nr_preview_{k}_{what}.f32");
+    let write = |file: &str, x: &[f32]| -> R<()> {
+        let mut w = vox_engine::source::F32Writer::create(&dir.join(file)).map_err(err)?;
+        w.write(x).map_err(err)?;
+        w.finish().map_err(err)?;
+        Ok(())
+    };
+    let (fr, fc, fd, fw) = (name("raw"), name("clean"), name("dry"), name("wet"));
+    write(&fr, &r_raw)?;
+    write(&fc, &r_clean)?;
+    write(&fd, &r_dry)?;
+    write(&fw, &r_wet)?;
+    // Remove the previous preview files (unused now).
+    if k > 0 {
+        for w in ["raw", "clean", "dry", "wet"] {
+            let _ = std::fs::remove_file(dir.join(format!("nr_preview_{}_{w}.f32", k - 1)));
+        }
+    }
+    let meta = vox_engine::source::SourceMeta {
+        id: u32::MAX,
+        name: "preview".into(),
+        len: 0,
+        raw_file: fr,
+        clean_file: fc,
+        nr_file: Some(fd),
+        nr_clean_file: Some(fw),
+        nr_key: None,
+        baked: false,
+    };
+    let src = Arc::new(vox_engine::source::Source::open(&dir, meta).map_err(err)?);
+    let mut sources = std::collections::HashMap::new();
+    sources.insert(u32::MAX, src);
+    let ptl = Arc::new(vox_engine::Timeline::new(vec![vox_engine::Clip::new(u32::MAX, 0, n)], sources));
+    let p = Player::start(ptl, 0, n, app.live.clone(), bypass).map_err(err)?;
+    *app.player.lock() = Some(p);
+    Ok(())
+}
+
+/// Apply the noise print with these settings to the whole project (and to
+/// every future take of it).
+#[tauri::command]
+fn apply_noise(app: State<App>, nr_db: f32, sens: f32) -> R<()> {
+    app.stop_player();
+    {
+        let mut g = app.project.write();
+        let p = g.as_mut().ok_or("aucun projet")?;
+        if p.noise_profile.is_none() {
+            return Err("Apprends d'abord le bruit : sélectionne 1 à 3 s sans voix.".into());
+        }
+        p.params.nr_db = nr_db.clamp(0.0, 40.0);
+        p.params.nr_sens = sens.clamp(0.0, 12.0);
+        p.nr_locked = true;
+        p.save().map_err(err)?;
+        app.sync_live(p);
+    }
+    start_nr_job(&app, "Bruit de fond retiré sur tout l'audio ✔")?;
+    app.bump();
+    Ok(())
 }
 
 /// Re-apply the noise print (after a failed or interrupted update).
@@ -933,6 +1089,9 @@ pub fn run() {
             get_script,
             set_script,
             apply_nr,
+            noise_view,
+            noise_preview,
+            apply_noise,
             delete_range,
             crop,
             undo,

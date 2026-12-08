@@ -81,7 +81,8 @@ where
 
 impl Player {
     /// Play [from, to) of `tl` through the chain described by `live`.
-    pub fn start(tl: Arc<Timeline>, from: usize, to: usize, live: Arc<Live>) -> Result<Self> {
+    /// `force_bypass`: Some(true) plays the original whatever the A/B switch says.
+    pub fn start(tl: Arc<Timeline>, from: usize, to: usize, live: Arc<Live>, force_bypass: Option<bool>) -> Result<Self> {
         let host = cpal::default_host();
         let dev = host.default_output_device().ok_or_else(|| anyhow!("aucune sortie audio"))?;
         let supported = dev.default_output_config()?;
@@ -116,7 +117,7 @@ impl Player {
             let (mut chain, mut ver) = {
                 let c = live.cfg.lock();
                 let mut ch = Chain::new(&c.params, &c.analysis, c.gain_db, c.bypass_gain_db);
-                ch.bypass = c.bypass;
+                ch.bypass = force_bypass.unwrap_or(c.bypass);
                 (ch, live.version.load(Ordering::Relaxed))
             };
             const BLOCK: usize = 1024;
@@ -135,7 +136,7 @@ impl Player {
                 if v != ver {
                     let c = live.cfg.lock();
                     chain.configure(&c.params, &c.analysis, c.gain_db, c.bypass_gain_db);
-                    chain.bypass = c.bypass;
+                    chain.bypass = force_bypass.unwrap_or(c.bypass);
                     ver = v;
                 }
                 if !done_rendering && prod.slots() >= (BLOCK as f64 / step) as usize + 8 {

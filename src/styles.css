@@ -1166,3 +1166,27 @@ body.counting .rec-btn { animation: blink 1s infinite; }
 .fx-icon { font-size: 20px; width: 26px; text-align: center; }
 .fx-item b { display: block; font-size: 13px; font-weight: 600; }
 .fx-item small { display: block; font-size: 11.5px; color: var(--muted); }
+
+/* ------------------------------------------------------------ noise dialog */
+.modal.nd { width: min(720px, 94vw); }
+.nd-sub { font-size: 13px; color: var(--muted); line-height: 1.45; }
+.nd-sub b { color: var(--text); }
+.nd-spec { width: 100%; height: 170px; border-radius: 10px; border: 1px solid var(--line); }
+.nd-legend { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
+.nd-legend .lg { display: inline-block; width: 14px; height: 8px; border-radius: 2px; margin-left: 8px; }
+.nd-legend .lg.mean { background: rgba(150,160,180,0.6); }
+.nd-legend .lg.peak { height: 2px; background: rgba(190,200,215,0.9); }
+.nd-legend .lg.thr { height: 3px; background: var(--accent); }
+.nd-slider .slabel { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
+.nd-slider .sval { color: var(--accent); font-family: ui-monospace, Consolas, monospace; }
+.nd-slider input { width: 100%; }
+.nd-help { font-size: 11.5px; color: var(--dim); margin-top: 3px; }
+.nd-help b { color: var(--muted); }
+.nd-listen { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nd-lbl { font-size: 12.5px; color: var(--muted); margin-right: 4px; }
+.nd-play.on { background: rgba(63, 201, 176, 0.18); border-color: var(--teal); color: var(--teal); }
+.modal-actions { display: flex; gap: 8px; align-items: center; }
+.ns-ok { color: var(--good); }
+.ns-warn { color: var(--ok); }
+.ns-work { color: var(--teal); }
+.ns-none { color: var(--muted); }

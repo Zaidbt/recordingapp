@@ -18,6 +18,9 @@ use crate::timeline::Timeline;
 pub const N: usize = 2048;
 pub const HOP: usize = 512;
 pub const BINS: usize = N / 2 + 1;
+/// Speech range used to tell voice frames from noise frames (150 Hz - 8 kHz).
+const LO_BIN: usize = 150 * N / 48_000;
+const HI_BIN: usize = 8_000 * N / 48_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NoiseProfile {
@@ -26,6 +29,12 @@ pub struct NoiseProfile {
     /// Same, measured on the AI-denoised signal (what is left after RNNoise).
     #[serde(default)]
     pub power_wet: Vec<f32>,
+    /// 95th percentile of the power per bin: how loud the noise gets at its
+    /// peaks (catches crackles and "tch tch" that an average misses).
+    #[serde(default)]
+    pub p95: Vec<f32>,
+    #[serde(default)]
+    pub p95_wet: Vec<f32>,
     /// Seconds of audio the profile was learned from.
     pub seconds: f32,
     /// true = learned on the user's selection, false = found automatically.
@@ -36,11 +45,31 @@ impl NoiseProfile {
     /// Short fingerprint used to know whether a source is up to date.
     pub fn hash(&self) -> u64 {
         let mut h: u64 = 1469598103934665603;
-        for v in &self.power {
+        for v in self.power.iter().chain(&self.p95) {
             h ^= v.to_bits() as u64;
             h = h.wrapping_mul(1099511628211);
         }
         h
+    }
+
+    /// Level per bin under which sound is treated as noise. `sensitivity_db`
+    /// (the "Seuil" slider) raises it: 0 = only the quietest noise, 12 = also
+    /// sounds well above the noise peaks.
+    pub fn thresholds(&self, wet: bool, sensitivity_db: f32) -> Thresholds {
+        Thresholds { bins: self.threshold(wet, sensitivity_db), voice: self.threshold(wet, 6.0) }
+    }
+
+    pub fn threshold(&self, wet: bool, sensitivity_db: f32) -> Vec<f32> {
+        let (mean, p95) = if wet && self.power_wet.len() == BINS {
+            (&self.power_wet, &self.p95_wet)
+        } else {
+            (&self.power, &self.p95)
+        };
+        if p95.len() == BINS {
+            p95.iter().map(|p| p * 10f32.powf((sensitivity_db - 5.0) / 10.0) + 1e-20).collect()
+        } else {
+            mean.iter().map(|p| p * 10f32.powf(sensitivity_db / 10.0) + 1e-20).collect()
+        }
     }
 }
 
@@ -106,21 +135,45 @@ pub fn learn(tl: &Timeline, range: Option<(usize, usize)>) -> Option<NoiseProfil
     let mut acc = vec![0f64; BINS];
     let mut acc_w = vec![0f64; BINS];
     let mut p = vec![0f32; BINS];
-    for &s in &starts {
+    // Frames kept for the percentiles (at most 1500, evenly spread).
+    let stride = starts.len().div_ceil(1500).max(1);
+    let mut frames: Vec<Vec<f32>> = Vec::new();
+    let mut frames_w: Vec<Vec<f32>> = Vec::new();
+    for (i, &s) in starts.iter().enumerate() {
         tl.render_base(s, &mut raw, &mut wet);
         st.power(&raw, &mut p);
         for k in 0..BINS {
             acc[k] += p[k] as f64;
         }
+        if i % stride == 0 {
+            frames.push(p.clone());
+        }
         st.power(&wet, &mut p);
         for k in 0..BINS {
             acc_w[k] += p[k] as f64;
         }
+        if i % stride == 0 {
+            frames_w.push(p.clone());
+        }
     }
     let n = starts.len().max(1) as f64;
+    let pct = |fr: &[Vec<f32>]| -> Vec<f32> {
+        let mut col = vec![0f32; fr.len()];
+        let idx = ((fr.len() as f32 - 1.0) * 0.95).round() as usize;
+        (0..BINS)
+            .map(|k| {
+                for (j, f) in fr.iter().enumerate() {
+                    col[j] = f[k];
+                }
+                *col.select_nth_unstable_by(idx, |a, b| a.partial_cmp(b).unwrap()).1
+            })
+            .collect()
+    };
     Some(NoiseProfile {
         power: acc.iter().map(|v| (v / n) as f32).collect(),
         power_wet: acc_w.iter().map(|v| (v / n) as f32).collect(),
+        p95: pct(&frames),
+        p95_wet: pct(&frames_w),
         seconds: (starts.len() * HOP) as f32 / 48_000.0,
         manual: range.is_some(),
     })
@@ -132,22 +185,50 @@ pub fn learn(tl: &Timeline, range: Option<(usize, usize)>) -> Option<NoiseProfil
 /// level + `sensitivity_db`: below it the bin is lowered by `reduction_db`,
 /// above it it is kept, with a 6 dB soft knee. Gains are smoothed across
 /// frequency and released slowly over time, which avoids "musical noise".
-pub fn reduce(
+pub fn reduce(input: &[f32], thr: &Thresholds, reduction_db: f32, out: &mut F32Writer, progress: &mut dyn FnMut(f32)) -> Result<()> {
+    reduce_to(input, thr, reduction_db, &mut |c| out.write(c), progress)
+}
+
+/// Per-bin levels: `bins` = the user's threshold (Seuil), `voice` = fixed
+/// reference used only to decide whether a frame contains voice at all.
+pub struct Thresholds {
+    pub bins: Vec<f32>,
+    pub voice: Vec<f32>,
+}
+
+/// Same, in memory (previews).
+pub fn reduce_vec(input: &[f32], thr: &Thresholds, reduction_db: f32) -> Vec<f32> {
+    let mut v = Vec::with_capacity(input.len());
+    let _ = reduce_to(
+        input,
+        thr,
+        reduction_db,
+        &mut |c| {
+            v.extend_from_slice(c);
+            Ok(())
+        },
+        &mut |_| {},
+    );
+    v
+}
+
+fn reduce_to(
     input: &[f32],
-    noise_power: &[f32],
+    thresholds: &Thresholds,
     reduction_db: f32,
-    sensitivity_db: f32,
-    out: &mut F32Writer,
+    out: &mut dyn FnMut(&[f32]) -> Result<()>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
     let len = input.len();
     let mut st = Stft::new();
     let red = reduction_db.max(0.0);
-    let thr: Vec<f32> = noise_power.iter().map(|p| p * 10f32.powf(sensitivity_db / 10.0) + 1e-20).collect();
+    let thr = &thresholds.bins;
+    let vthr = &thresholds.voice;
     let norm = 1.0 / (N as f32 * 1.5); // IFFT scale × Hann² overlap-add (75 %) = 1.5
     let mut acc = vec![0f32; N];
     let mut ps = vec![0f32; BINS]; // smoothed power
     let mut gdb = vec![0f32; BINS];
+    let mut dil = vec![0f32; BINS];
     let mut gprev = vec![0f32; BINS]; // gain in dB (<= 0)
     let mut frame = vec![0f32; N];
     let mut chunk: Vec<f32> = Vec::with_capacity(1 << 16);
@@ -164,20 +245,41 @@ pub fn reduce(
             st.buf[i] = Complex32::new(frame[i] * st.win[i], 0.0);
         }
         st.fwd.process(&mut st.buf);
+        let mut open = 0usize;
         for k in 0..BINS {
             let p = st.buf[k].norm_sqr();
             ps[k] = 0.5 * ps[k] + 0.5 * p;
             let over = 10.0 * ((ps[k].max(p)) / thr[k] + 1e-20).log10(); // dB above threshold
             let t = ((over + KNEE / 2.0) / KNEE).clamp(0.0, 1.0);
             gdb[k] = -red * (1.0 - t);
+            if (LO_BIN..HI_BIN).contains(&k) && ps[k].max(p) > vthr[k] {
+                open += 1;
+            }
+        }
+        // A frame where only a few scattered bins poke above the noise is
+        // still noise (random peaks, "tch"): close it. Voice lights up many
+        // bins at once (harmonics, or broadband for "s" / "ch").
+        let frac = open as f32 / (HI_BIN - LO_BIN) as f32;
+        let w = ((frac - 0.06) / 0.08).clamp(0.0, 1.0);
+        if w < 1.0 {
+            for g in gdb.iter_mut() {
+                *g = *g * w - red * (1.0 - w);
+            }
+        }
+        // Frequency smoothing that protects the voice: a bin keeps the gain of
+        // its most open neighbour (±2 bins, so a harmonic and its skirt stay
+        // whole), then a light ±1 average removes "musical noise" specks.
+        for k in 0..BINS {
+            let lo = k.saturating_sub(2);
+            let hi = (k + 2).min(BINS - 1);
+            dil[k] = gdb[lo..=hi].iter().fold(f32::MIN, |m, v| m.max(*v));
         }
         for k in 0..BINS {
-            // Frequency smoothing (±3 bins, in dB), then attack instantly / release slowly.
-            let lo = k.saturating_sub(3);
-            let hi = (k + 3).min(BINS - 1);
-            let m = gdb[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32;
-            let v = m.max(gprev[k] - RELEASE_DB_PER_HOP);
-            gprev[k] = v;
+            let lo = k.saturating_sub(1);
+            let hi = (k + 1).min(BINS - 1);
+            let m = dil[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32;
+            // Attack instantly, release slowly.
+            gprev[k] = m.max(gprev[k] - RELEASE_DB_PER_HOP);
         }
         for k in 0..BINS {
             let g = 10f32.powf(gprev[k] / 20.0);
@@ -202,12 +304,12 @@ pub fn reduce(
         acc[N - HOP..].iter_mut().for_each(|v| *v = 0.0);
         s += HOP as isize;
         if chunk.len() >= 1 << 16 {
-            out.write(&chunk)?;
+            out(&chunk)?;
             chunk.clear();
             progress(written as f32 / len.max(1) as f32);
         }
     }
-    out.write(&chunk)?;
+    out(&chunk)?;
     progress(1.0);
     Ok(())
 }

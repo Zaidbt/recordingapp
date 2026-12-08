@@ -33,6 +33,8 @@ struct ProjectFile {
     auto_enabled: bool,
     lufs: f32,
     noise_profile: Option<NoiseProfile>,
+    #[serde(default)]
+    nr_locked: bool,
 }
 
 impl Default for ProjectFile {
@@ -51,6 +53,7 @@ impl Default for ProjectFile {
             auto_enabled: true,
             lufs: 0.0,
             noise_profile: None,
+            nr_locked: false,
         }
     }
 }
@@ -73,6 +76,8 @@ pub struct Project {
     pub auto_enabled: bool,
     /// Learned room-noise spectrum (noise print).
     pub noise_profile: Option<NoiseProfile>,
+    /// The user chose the noise-reduction strength / threshold: Auto keeps them.
+    pub nr_locked: bool,
     undo: Vec<Vec<Clip>>,
     redo: Vec<Vec<Clip>>,
 }
@@ -101,6 +106,7 @@ impl Project {
             lufs: 0.0,
             auto_enabled: true,
             noise_profile: None,
+            nr_locked: false,
             undo: vec![],
             redo: vec![],
         };
@@ -134,6 +140,7 @@ impl Project {
             lufs: f.lufs,
             auto_enabled: f.auto_enabled,
             noise_profile: f.noise_profile,
+            nr_locked: f.nr_locked,
             undo: vec![],
             redo: vec![],
         };
@@ -160,7 +167,8 @@ impl Project {
         if self.params.nr_db <= 0.05 {
             return None;
         }
-        Some(format!("{:.1}_{:.2}_{:x}", self.params.nr_db, self.params.nr_sens, prof.hash()))
+        // "v2": reduction algorithm version (a new one rebuilds the files).
+        Some(format!("v2_{:.1}_{:.2}_{:x}", self.params.nr_db, self.params.nr_sens, prof.hash()))
     }
 
     /// Learn the noise print: on [a, b) if given, else automatically on the pauses.
@@ -227,6 +235,7 @@ impl Project {
             auto_enabled: self.auto_enabled,
             lufs: self.lufs,
             noise_profile: self.noise_profile.clone(),
+            nr_locked: self.nr_locked,
         };
         let tmp = self.dir.join("project.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&f)?)?;
@@ -412,6 +421,12 @@ impl Project {
             self.noise_profile = noiseprint::learn(&self.timeline, None);
         }
         let mut p = analysis::auto_params(&self.report, &self.params);
+        if self.nr_locked && self.noise_profile.is_some() {
+            // Keep the strength / threshold the user chose (auto_params keeps them).
+            self.params = p;
+            self.loudness_valid = false;
+            return;
+        }
         p.nr_db = if self.noise_profile.is_none() {
             0.0
         } else if snr < 30.0 {
@@ -760,17 +775,17 @@ impl NrPlan {
                     let nr_clean_file = format!("nr_{:04}_{stamp}.wet.f32", meta.id);
                     // AI denoise already ran on the raw take (clean file); the noise
                     // print now removes what is left, from both signals.
-                    let wet_profile = if prof.power_wet.len() == prof.power.len() { &prof.power_wet } else { &prof.power };
+                    let (thr, thr_w) = (prof.thresholds(false, self.sens), prof.thresholds(true, self.sens));
                     {
                         let mut w = F32Writer::create(&self.audio_dir.join(&nr_file))?;
-                        noiseprint::reduce(src.raw(), &prof.power, self.nr_db, self.sens, &mut w, &mut |f| {
+                        noiseprint::reduce(src.raw(), &thr, self.nr_db, &mut w, &mut |f| {
                             progress("Retrait du bruit de fond (empreinte)", base + f / n * 0.5)
                         })?;
                         w.finish()?;
                     }
                     {
                         let mut w = F32Writer::create(&self.audio_dir.join(&nr_clean_file))?;
-                        noiseprint::reduce(src.clean(), wet_profile, self.nr_db, self.sens, &mut w, &mut |f| {
+                        noiseprint::reduce(src.clean(), &thr_w, self.nr_db, &mut w, &mut |f| {
                             progress("Retrait du bruit de fond (empreinte)", base + (0.5 + f * 0.5) / n)
                         })?;
                         w.finish()?;
