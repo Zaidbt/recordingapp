@@ -28,6 +28,15 @@ fn main() -> anyhow::Result<()> {
         let y = reduce_vec(&raw, &prof.thresholds(false, sens), red);
         w(&name, &y)?;
     }
+    // AI-denoised signal (what the chain mostly plays at denoise 98 %).
+    let clean = s.clean().to_vec();
+    w("clean", &clean)?;
+    for sens in [6.0f32, 12.0] {
+        let y = reduce_vec(&clean, &prof.thresholds(true, sens), 30.0);
+        w(&format!("clean_wetprof_s{sens}"), &y)?;
+        let y = reduce_vec(&clean, &prof.thresholds(false, sens), 30.0);
+        w(&format!("clean_rawprof_s{sens}"), &y)?;
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

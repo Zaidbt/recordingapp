@@ -56,7 +56,14 @@ impl NoiseProfile {
     /// (the "Seuil" slider) raises it: 0 = only the quietest noise, 12 = also
     /// sounds well above the noise peaks.
     pub fn thresholds(&self, wet: bool, sensitivity_db: f32) -> Thresholds {
-        Thresholds { bins: self.threshold(wet, sensitivity_db), voice: self.threshold(wet, 6.0) }
+        Thresholds {
+            bins: self.threshold(wet, sensitivity_db),
+            voice: self.threshold(wet, 6.0),
+            // Noise that hides under the voice: the AI denoiser lets it through
+            // while someone speaks, so the original level is the right estimate
+            // for both signals.
+            noise: if self.power.len() == BINS { self.power.clone() } else { vec![0.0; BINS] },
+        }
     }
 
     pub fn threshold(&self, wet: bool, sensitivity_db: f32) -> Vec<f32> {
@@ -194,6 +201,8 @@ pub fn reduce(input: &[f32], thr: &Thresholds, reduction_db: f32, out: &mut F32W
 pub struct Thresholds {
     pub bins: Vec<f32>,
     pub voice: Vec<f32>,
+    /// Mean noise power per bin (subtracted under the voice).
+    pub noise: Vec<f32>,
 }
 
 /// Same, in memory (previews).
@@ -224,6 +233,14 @@ fn reduce_to(
     let red = reduction_db.max(0.0);
     let thr = &thresholds.bins;
     let vthr = &thresholds.voice;
+    let noise = &thresholds.noise;
+    // Under the voice the noise is subtracted (Wiener-style): over-subtraction
+    // 1.5, never more than 15 dB (or the "Intensité" setting) per bin, so the
+    // voice keeps its body (measured: -1 dB voice, -12 dB noise under it).
+    let alpha: f32 = 1.5;
+    let wfl_db: f32 = 15.0;
+    let wfloor = 10f32.powf(-wfl_db.min(red) / 10.0);
+    let mut wdb = vec![0f32; BINS];
     let norm = 1.0 / (N as f32 * 1.5); // IFFT scale × Hann² overlap-add (75 %) = 1.5
     let mut acc = vec![0f32; N];
     let mut ps = vec![0f32; BINS]; // smoothed power
@@ -249,6 +266,10 @@ fn reduce_to(
         for k in 0..BINS {
             let p = st.buf[k].norm_sqr();
             ps[k] = 0.5 * ps[k] + 0.5 * p;
+            // Under the voice: subtract the noise share of every bin (Wiener).
+            let snr = (ps[k].max(p) / (noise[k] + 1e-20)).max(1e-6);
+            let gw = (1.0 - alpha / snr).max(wfloor);
+            wdb[k] = 10.0 * gw.log10(); // power gain -> amplitude dB
             let over = 10.0 * ((ps[k].max(p)) / thr[k] + 1e-20).log10(); // dB above threshold
             let t = ((over + KNEE / 2.0) / KNEE).clamp(0.0, 1.0);
             gdb[k] = -red * (1.0 - t);
@@ -282,7 +303,10 @@ fn reduce_to(
             gprev[k] = m.max(gprev[k] - RELEASE_DB_PER_HOP);
         }
         for k in 0..BINS {
-            let g = 10f32.powf(gprev[k] / 20.0);
+            let lo = k.saturating_sub(1);
+            let hi = (k + 1).min(BINS - 1);
+            let w = wdb[lo..=hi].iter().sum::<f32>() / (hi - lo + 1) as f32;
+            let g = 10f32.powf((gprev[k] + w).max(-red) / 20.0);
             st.buf[k] *= g;
             if k > 0 && k < N / 2 {
                 st.buf[N - k] = st.buf[k].conj();
