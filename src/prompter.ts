@@ -44,7 +44,7 @@ export class Prompter {
       <div class="pr-wrap">
         <div class="pr-body">
           <div class="pr-view"></div>
-          <textarea class="pr-editor" placeholder="Colle ou écris ton texte ici (ton histoire, ton script…).&#10;&#10;Pendant l'enregistrement, il défile tout seul à ta vitesse et t'attend quand tu fais une pause.&#10;Clique sur un mot pour repartir de là."></textarea>
+          <textarea class="pr-editor" dir="auto" placeholder="Colle ou écris ton texte ici (ton histoire, ton script…).&#10;&#10;Pendant l'enregistrement, il défile tout seul à ta vitesse et t'attend quand tu fais une pause.&#10;Clique sur un mot pour repartir de là."></textarea>
         </div>
         <div class="pr-line"></div>
       </div>`;
@@ -176,7 +176,7 @@ export class Prompter {
     for (const p of paras) {
       const parts = p.split(/(\s+)/).filter((x) => x.length);
       const line = parts.map((w) => (/^\s+$/.test(w) ? w : `<span data-i="${i++}">${esc(w)}</span>`)).join("");
-      html.push(`<p>${line || "&nbsp;"}</p>`);
+      html.push(`<p dir="auto">${line || "&nbsp;"}</p>`);
     }
     this.view.innerHTML = html.join("") + `<div class="pr-end">— fin du texte —</div>`;
     this.words = Array.from(this.view.querySelectorAll("span[data-i]"));
