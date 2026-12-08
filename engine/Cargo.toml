@@ -1,0 +1,23 @@
+[package]
+name = "vox-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Voice-over audio engine: recording files, auto mastering chain, non-destructive editing, export"
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1"
+ebur128 = "0.1"
+hound = "3.5"
+memmap2 = "0.9"
+nnnoiseless = "0.5"
+parking_lot = "0.12"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", features = ["all"] }
+
+[dev-dependencies]
+ebur128 = "0.1"
+hound = "3.5"
+tempfile = "3"
