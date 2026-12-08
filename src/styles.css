@@ -1196,4 +1196,5 @@ body.counting .rec-btn { animation: blink 1s infinite; }
 .mu-file { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--panel2, rgba(255,255,255,0.05)); }
 .mu-name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mu-len { color: var(--muted); font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
-.mu-check { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-top: 4px; }
+.modal label.mu-check { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; font-size: 13px; margin-top: 4px; text-align: left; }
+.modal label.mu-check input { width: auto; margin: 0; }
