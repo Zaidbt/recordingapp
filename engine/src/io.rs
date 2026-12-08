@@ -17,8 +17,32 @@ use crate::source::F32Writer;
 /// Decode any common audio file (wav, mp3, m4a/aac, flac, ogg) to a mono f32
 /// file at the file's own sample rate. Returns that sample rate.
 pub fn decode_to_f32(path: &Path, out: &mut F32Writer, progress: &mut dyn FnMut(f32)) -> Result<u32> {
+    let mut mono: Vec<f32> = Vec::new();
+    decode_with(path, progress, &mut |inter, ch| {
+        mono.clear();
+        mono.extend(inter.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+        out.write(&mono)
+    })
+}
+
+/// Decode to two channels in memory (mono files are duplicated). Returns
+/// (left, right, sample rate).
+pub fn decode_stereo(path: &Path, progress: &mut dyn FnMut(f32)) -> Result<(Vec<f32>, Vec<f32>, u32)> {
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    let sr = decode_with(path, progress, &mut |inter, ch| {
+        for f in inter.chunks_exact(ch) {
+            l.push(f[0]);
+            r.push(if ch > 1 { f[1] } else { f[0] });
+        }
+        Ok(())
+    })?;
+    Ok((l, r, sr))
+}
+
+/// Decode `path` and hand every block to `sink` as interleaved samples with
+/// their channel count. Returns the file's sample rate.
+fn decode_with(path: &Path, progress: &mut dyn FnMut(f32), sink: &mut dyn FnMut(&[f32], usize) -> Result<()>) -> Result<u32> {
     let file = File::open(path)?;
-    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0).max(1);
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -40,9 +64,7 @@ pub fn decode_to_f32(path: &Path, out: &mut F32Writer, progress: &mut dyn FnMut(
     let sr = track.codec_params.sample_rate.unwrap_or(48_000);
     let n_frames = track.codec_params.n_frames.unwrap_or(0);
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    let mut mono: Vec<f32> = Vec::new();
     let mut done: u64 = 0;
-    let _ = total_bytes;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -59,10 +81,8 @@ pub fn decode_to_f32(path: &Path, out: &mut F32Writer, progress: &mut dyn FnMut(
                 let ch = spec.channels.count().max(1);
                 let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
                 buf.copy_interleaved_ref(decoded);
-                mono.clear();
-                mono.extend(buf.samples().chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
-                out.write(&mono)?;
-                done += mono.len() as u64;
+                sink(buf.samples(), ch)?;
+                done += (buf.samples().len() / ch) as u64;
                 if n_frames > 0 {
                     progress((done as f32 / n_frames as f32).min(1.0));
                 }
@@ -150,10 +170,13 @@ pub fn resample(input: &[f32], in_sr: u32, out_sr: u32, sink: &mut dyn FnMut(&[f
 
 /// Write a 48 kHz WAV file, 16 or 24-bit, mono or stereo (dual mono),
 /// pulling samples from `render` until it returns 0.
+/// `render` fills interleaved samples with `in_ch` channels (1 or 2) and
+/// returns how many samples it wrote; they are written as `channels`.
 pub fn write_wav(
     path: &Path,
     channels: u16,
     bits: u16,
+    in_ch: usize,
     total: usize,
     render: &mut dyn FnMut(&mut [f32]) -> usize,
     progress: &mut dyn FnMut(f32),
@@ -164,16 +187,18 @@ pub fn write_wav(
     }
     let mut w = hound::WavWriter::create(path, spec)?;
     let scale = if bits == 16 { 32767.0 } else { 8_388_607.0 };
-    let mut buf = vec![0f32; 1 << 15];
+    let mut buf = vec![0f32; (1 << 15) * in_ch];
     let mut done = 0usize;
     loop {
         let n = render(&mut buf);
         if n == 0 {
             break;
         }
-        for &v in &buf[..n] {
-            let s = (v.clamp(-1.0, 1.0) * scale).round() as i32;
-            for _ in 0..channels {
+        let q = |v: f32| (v.clamp(-1.0, 1.0) * scale).round() as i32;
+        for f in buf[..n].chunks_exact(in_ch) {
+            let (l, r) = if in_ch > 1 { (f[0], f[1]) } else { (f[0], f[0]) };
+            let outs: [i32; 2] = if channels > 1 { [q(l), q(r)] } else { [q(0.5 * (l + r)), 0] };
+            for &s in &outs[..channels.min(2) as usize] {
                 if bits == 16 {
                     w.write_sample(s as i16)?;
                 } else {
@@ -181,7 +206,7 @@ pub fn write_wav(
                 }
             }
         }
-        done += n;
+        done += n / in_ch;
         progress((done as f32 / total.max(1) as f32).min(1.0));
     }
     w.finalize()?;

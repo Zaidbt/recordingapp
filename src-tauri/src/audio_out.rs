@@ -12,6 +12,7 @@ use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use parking_lot::Mutex;
+use vox_engine::music::{MusicMix, MusicTrack};
 use vox_engine::{Analysis, Chain, Params, Timeline};
 
 /// Settings shared with the render thread.
@@ -22,6 +23,8 @@ pub struct LiveCfg {
     pub gain_db: f32,
     pub bypass_gain_db: f32,
     pub bypass: bool,
+    /// Background music (mixed under the voice when playing the project).
+    pub music: Option<Arc<MusicTrack>>,
 }
 
 pub struct Live {
@@ -60,15 +63,22 @@ where
         move |out: &mut [T], _| {
             let mut n = 0u64;
             for frame in out.chunks_exact_mut(ch) {
-                let v = match cons.pop() {
-                    Ok(v) => {
-                        n += 1;
-                        v
-                    }
-                    Err(_) => 0.0,
+                // The ring holds interleaved stereo pairs.
+                let (l, r) = if cons.slots() >= 2 {
+                    n += 1;
+                    (cons.pop().unwrap_or(0.0), cons.pop().unwrap_or(0.0))
+                } else {
+                    (0.0, 0.0)
                 };
-                for s in frame.iter_mut() {
-                    *s = T::from_sample(v);
+                match frame.len() {
+                    1 => frame[0] = T::from_sample(0.5 * (l + r)),
+                    _ => {
+                        frame[0] = T::from_sample(l);
+                        frame[1] = T::from_sample(r);
+                        for s in frame[2..].iter_mut() {
+                            *s = T::from_sample(0.5 * (l + r));
+                        }
+                    }
                 }
             }
             played.fetch_add(n, Ordering::Relaxed);
@@ -82,7 +92,8 @@ where
 impl Player {
     /// Play [from, to) of `tl` through the chain described by `live`.
     /// `force_bypass`: Some(true) plays the original whatever the A/B switch says.
-    pub fn start(tl: Arc<Timeline>, from: usize, to: usize, live: Arc<Live>, force_bypass: Option<bool>) -> Result<Self> {
+    /// `with_music`: mix the project's background music under the voice.
+    pub fn start(tl: Arc<Timeline>, from: usize, to: usize, live: Arc<Live>, force_bypass: Option<bool>, with_music: bool) -> Result<Self> {
         let host = cpal::default_host();
         let dev = host.default_output_device().ok_or_else(|| anyhow!("aucune sortie audio"))?;
         let supported = dev.default_output_config()?;
@@ -96,7 +107,7 @@ impl Player {
         let (st, fin, pl) = (stop.clone(), finished.clone(), played.clone());
         let to = to.min(tl.len());
         let thread = std::thread::spawn(move || {
-            let ring = (dev_sr as usize / 10).max(4096); // ~100 ms
+            let ring = 2 * (dev_sr as usize / 10).max(4096); // ~100 ms of stereo pairs
             let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(ring);
             let stream = match fmt {
                 cpal::SampleFormat::F32 => build::<f32>(&dev, &cfg, cons, pl),
@@ -114,11 +125,15 @@ impl Player {
             };
             let _ = ready_tx.send(Ok(()));
 
-            let (mut chain, mut ver) = {
+            let total = tl.len();
+            let (mut chain, mut mix, mut ver) = {
                 let c = live.cfg.lock();
                 let mut ch = Chain::new(&c.params, &c.analysis, c.gain_db, c.bypass_gain_db);
                 ch.bypass = force_bypass.unwrap_or(c.bypass);
-                (ch, live.version.load(Ordering::Relaxed))
+                // The voice limiter delays the output by LATENCY samples.
+                let start = from as i64 - vox_engine::dsp::Limiter::LATENCY as i64;
+                let m = MusicMix::new(if with_music { c.music.clone() } else { None }, start, total, ch.ceiling_db());
+                (ch, m, live.version.load(Ordering::Relaxed))
             };
             const BLOCK: usize = 1024;
             let mut orig = vec![0f32; BLOCK];
@@ -127,7 +142,7 @@ impl Player {
             let mut pos = from;
             // Streaming cubic resampler 48 kHz -> device rate.
             let step = 48_000.0 / dev_sr as f64;
-            let mut hist: Vec<f32> = vec![0.0; 3];
+            let mut hist: Vec<(f32, f32)> = vec![(0.0, 0.0); 3];
             let mut t = 1.0f64;
             let mut produced_total = 0u64;
             let mut done_rendering = false;
@@ -137,9 +152,12 @@ impl Player {
                     let c = live.cfg.lock();
                     chain.configure(&c.params, &c.analysis, c.gain_db, c.bypass_gain_db);
                     chain.bypass = force_bypass.unwrap_or(c.bypass);
+                    if with_music {
+                        mix.set_track(c.music.clone());
+                    }
                     ver = v;
                 }
-                if !done_rendering && prod.slots() >= (BLOCK as f64 / step) as usize + 8 {
+                if !done_rendering && prod.slots() >= 2 * ((BLOCK as f64 / step) as usize + 8) {
                     let n = if pos < to { {
                         let m = BLOCK.min(to - pos);
                         tl.render3(pos, Some(&mut orig[..m]), &mut raw[..m], &mut clean[..m])
@@ -150,17 +168,21 @@ impl Player {
                     }
                     pos += n;
                     for i in 0..n {
-                        hist.push(chain.process(orig[i], raw[i], clean[i]));
+                        hist.push(mix.process(chain.process(orig[i], raw[i], clean[i])));
                     }
                     // hist[k] is input sample k; produce outputs while 4 points are available.
-                    while (t.floor() as usize) + 2 < hist.len() {
-                        let i = t.floor() as usize;
-                        let f = (t - i as f64) as f32;
-                        let (y0, y1, y2, y3) = (hist[i - 1], hist[i], hist[i + 1], hist[i + 2]);
+                    let cubic = |f: f32, y0: f32, y1: f32, y2: f32, y3: f32| {
                         let c1 = 0.5 * (y2 - y0);
                         let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
                         let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-                        let _ = prod.push(((c3 * f + c2) * f + c1) * f + y1);
+                        ((c3 * f + c2) * f + c1) * f + y1
+                    };
+                    while (t.floor() as usize) + 2 < hist.len() {
+                        let i = t.floor() as usize;
+                        let f = (t - i as f64) as f32;
+                        let (a, b, c, d) = (hist[i - 1], hist[i], hist[i + 1], hist[i + 2]);
+                        let _ = prod.push(cubic(f, a.0, b.0, c.0, d.0));
+                        let _ = prod.push(cubic(f, a.1, b.1, c.1, d.1));
                         produced_total += 1;
                         t += step;
                     }

@@ -15,10 +15,14 @@ export class Prompter {
   private pos = 0; // word index (fractional) at the reading line
   private running = false;
   private editing = false;
-  private wpm = Number(localStorage.getItem("prompterWpm") || 150);
+  private wpm = Number(localStorage.getItem("prompterWpm2") || 110);
   private size = Number(localStorage.getItem("prompterSize") || 34);
   private follow = localStorage.getItem("prompterFollow") !== "0";
   private floor = -60;
+  /** Recent voice level (peaks): "speaking" means close to it, not just above the room. */
+  private voice = -30;
+  /** Relative reading time of each word (long words take longer; mean = 1). */
+  private weights: number[] = [];
   private hold = 0;
   private manualUntil = 0;
   private lastCur = -1;
@@ -116,7 +120,7 @@ export class Prompter {
 
   setWpm(v: number) {
     this.wpm = Math.max(60, Math.min(300, v));
-    localStorage.setItem("prompterWpm", String(this.wpm));
+    localStorage.setItem("prompterWpm2", String(this.wpm));
     (this.el.querySelector(".pr-wpm") as HTMLElement).textContent = `${this.wpm} mots/min`;
   }
 
@@ -137,6 +141,7 @@ export class Prompter {
     this.running = true;
     this.el.classList.add("running");
     this.hold = 0;
+    this.voice = -30;
   }
 
   stop() {
@@ -155,8 +160,11 @@ export class Prompter {
     if (!this.running || this.editing || !this.words.length) return;
     // Room level: follows quiet moments quickly, rises slowly.
     this.floor = levelDb < this.floor ? levelDb : this.floor + dt * 2;
-    const speaking = levelDb > Math.max(this.floor + 12, -70);
-    this.hold = speaking ? 0.35 : Math.max(0, this.hold - dt);
+    // Voice level: jumps up with the voice, slowly forgets it.
+    this.voice = levelDb > this.voice ? levelDb : Math.max(this.voice - dt * 3, this.floor + 20);
+    // Speaking = near your voice level, not a breath or a noise in a quiet room.
+    const speaking = levelDb > Math.max(this.floor + 15, this.voice - 18, -60);
+    this.hold = speaking ? 0.25 : Math.max(0, this.hold - dt);
     const now = performance.now();
     if (now < this.manualUntil) {
       // The user scrolls by hand: the reading line follows the view.
@@ -164,7 +172,10 @@ export class Prompter {
       this.highlight();
       return;
     }
-    if (!this.follow || this.hold > 0) this.pos = Math.min(this.words.length, this.pos + (this.wpm / 60) * dt);
+    if (!this.follow || this.hold > 0) {
+      const w = this.weights[Math.min(this.weights.length - 1, Math.floor(this.pos))] || 1;
+      this.pos = Math.min(this.words.length, this.pos + ((this.wpm / 60) * dt) / w);
+    }
     this.highlight();
     this.scrollTo(false, dt);
   }
@@ -180,6 +191,13 @@ export class Prompter {
     }
     this.view.innerHTML = html.join("") + `<div class="pr-end">— fin du texte —</div>`;
     this.words = Array.from(this.view.querySelectorAll("span[data-i]"));
+    // Arabic short vowels / tatweel and punctuation don't take reading time.
+    const raw = this.words.map((w) => {
+      const n = (w.textContent || "").replace(/[\u064B-\u0652\u0640.,;:!?…«»"'()\-–—،؛؟]/g, "").length;
+      return Math.max(0.5, Math.min(2.2, n / 5));
+    });
+    const mean = raw.reduce((a, b) => a + b, 0) / Math.max(1, raw.length);
+    this.weights = raw.map((w) => w / (mean || 1));
     this.pos = Math.min(this.pos, this.words.length);
     this.lastCur = -1;
     this.highlight();

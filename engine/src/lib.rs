@@ -11,6 +11,7 @@ pub mod denoise;
 pub mod dsp;
 pub mod fx;
 pub mod io;
+pub mod music;
 pub mod noiseprint;
 pub mod project;
 pub mod source;

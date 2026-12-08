@@ -11,6 +11,7 @@ use crate::analysis::{self, Report};
 use crate::chain::{Analysis, Chain, Params};
 use crate::dsp::Limiter;
 use crate::io;
+use crate::music::{MusicMix, MusicSettings, MusicTrack};
 use crate::noiseprint::{self, NoiseProfile};
 use crate::source::{F32Writer, Source, SourceMeta};
 use crate::timeline::{Clip, Timeline};
@@ -35,6 +36,8 @@ struct ProjectFile {
     noise_profile: Option<NoiseProfile>,
     #[serde(default)]
     nr_locked: bool,
+    #[serde(default)]
+    music: Option<MusicSettings>,
 }
 
 impl Default for ProjectFile {
@@ -54,6 +57,7 @@ impl Default for ProjectFile {
             lufs: 0.0,
             noise_profile: None,
             nr_locked: false,
+            music: None,
         }
     }
 }
@@ -78,6 +82,8 @@ pub struct Project {
     pub noise_profile: Option<NoiseProfile>,
     /// The user chose the noise-reduction strength / threshold: Auto keeps them.
     pub nr_locked: bool,
+    /// Background music under the voice.
+    pub music: Option<Arc<MusicTrack>>,
     undo: Vec<Vec<Clip>>,
     redo: Vec<Vec<Clip>>,
 }
@@ -107,6 +113,7 @@ impl Project {
             auto_enabled: true,
             noise_profile: None,
             nr_locked: false,
+            music: None,
             undo: vec![],
             redo: vec![],
         };
@@ -141,6 +148,13 @@ impl Project {
             auto_enabled: f.auto_enabled,
             noise_profile: f.noise_profile,
             nr_locked: f.nr_locked,
+            music: f.music.and_then(|m| match MusicTrack::open(&audio, m) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("musique illisible: {e:#}");
+                    None
+                }
+            }),
             undo: vec![],
             redo: vec![],
         };
@@ -150,11 +164,14 @@ impl Project {
 
     /// Delete audio files no source uses any more (old noise-print versions).
     pub fn cleanup_files(&self) {
-        let used: std::collections::HashSet<String> = self.timeline.sources.values().flat_map(|s| s.files()).collect();
+        let mut used: std::collections::HashSet<String> = self.timeline.sources.values().flat_map(|s| s.files()).collect();
+        if let Some(m) = &self.music {
+            used.insert(m.settings.file.clone());
+        }
         if let Ok(rd) = std::fs::read_dir(self.audio_dir()) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("nr_") && !used.contains(&name) {
+                if (name.starts_with("nr_") || name.starts_with("music_")) && !used.contains(&name) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -236,6 +253,7 @@ impl Project {
             lufs: self.lufs,
             noise_profile: self.noise_profile.clone(),
             nr_locked: self.nr_locked,
+            music: self.music.as_ref().map(|m| m.settings.clone()),
         };
         let tmp = self.dir.join("project.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&f)?)?;
@@ -459,6 +477,28 @@ impl Project {
         self.loudness_valid = true;
     }
 
+    /// Replace (or remove) the background music. Unused files are deleted.
+    pub fn set_music(&mut self, settings: Option<MusicSettings>) -> Result<()> {
+        self.music = match settings {
+            Some(m) => Some(MusicTrack::open(&self.audio_dir(), m)?),
+            None => None,
+        };
+        self.save()?;
+        self.cleanup_files();
+        Ok(())
+    }
+
+    /// Change the music's volume / ducking / loop without re-importing it.
+    pub fn set_music_mix(&mut self, volume_db: f32, duck_db: f32, looped: bool) -> Result<()> {
+        let Some(m) = &self.music else { return Ok(()) };
+        let mut s = m.settings.clone();
+        s.volume_db = volume_db.clamp(-40.0, 6.0);
+        s.duck_db = duck_db.clamp(0.0, 30.0);
+        s.looped = looped;
+        self.music = Some(MusicTrack::open(&self.audio_dir(), s)?);
+        self.save()
+    }
+
     pub fn chain(&self) -> Chain {
         Chain::new(&self.params, &self.report.analysis, self.gain_db, self.bypass_gain_db)
     }
@@ -613,7 +653,23 @@ pub fn export_wav(
     opt: &ExportOptions,
     progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
+    export_wav_with_music(tl, chain, None, path, opt, progress)
+}
+
+/// Same, with the background music mixed under the processed voice.
+pub fn export_wav_with_music(
+    tl: &Timeline,
+    chain: Chain,
+    music: Option<Arc<MusicTrack>>,
+    path: &Path,
+    opt: &ExportOptions,
+    progress: &mut dyn FnMut(f32),
+) -> Result<()> {
     let (a, b) = opt.range.unwrap_or((0, tl.len()));
+    let music = if opt.processed { music } else { None };
+    let in_ch = if music.is_some() { 2 } else { 1 };
+    let mut mix = MusicMix::new(music, a as i64, tl.len(), chain.ceiling_db());
+    let mut st: Vec<f32> = Vec::new();
     // Render into a temporary f32 file to keep memory flat on long projects.
     let tmp = path.with_extension("render.tmp");
     {
@@ -624,7 +680,16 @@ pub fn export_wav(
             render_processed(tl, chain, a, b, &mut |x| {
                 done += x.len();
                 progress(0.8 * (done as f32 / total as f32).min(1.0));
-                w.write(x)
+                if !mix.active() {
+                    return w.write(x);
+                }
+                st.clear();
+                for &v in x {
+                    let (l, r) = mix.process(v);
+                    st.push(l);
+                    st.push(r);
+                }
+                w.write(&st)
             })?;
         } else {
             let mut orig = vec![0f32; 1 << 15];
@@ -653,7 +718,8 @@ pub fn export_wav(
         path,
         opt.channels,
         opt.bits,
-        total,
+        in_ch,
+        total / in_ch,
         &mut |buf| {
             let n = (total - pos).min(buf.len());
             buf[..n].copy_from_slice(&samples[pos..pos + n]);

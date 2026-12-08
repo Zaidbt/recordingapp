@@ -84,6 +84,15 @@ export interface ProjectView {
   revision: number;
   noise: NoiseInfo | null;
   gain_regions: [number, number, number][];
+  music: MusicView | null;
+}
+
+export interface MusicView {
+  name: string;
+  seconds: number;
+  volume_db: number;
+  duck_db: number;
+  looped: boolean;
 }
 
 export interface NoiseInfo {

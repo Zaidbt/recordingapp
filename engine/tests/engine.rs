@@ -341,3 +341,44 @@ fn relearning_the_noise_cleans_a_new_take() {
         assert!(drop > want, "{name}: noise of the new take only lowered by {drop:.1} dB");
     }
 }
+
+#[test]
+fn background_music_is_mixed_in_stereo_and_ducks_under_the_voice() {
+    let (dir, mut p) = project_with(8.0, 48_000);
+    p.auto();
+    // 3 s of a stereo music: 440 Hz left, 660 Hz right (it loops).
+    let mpath = dir.path().join("music.wav");
+    let spec = hound::WavSpec { channels: 2, sample_rate: 44_100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(&mpath, spec).unwrap();
+    for i in 0..44_100 * 3 {
+        let t = i as f32 / 44_100.0;
+        w.write_sample(((2.0 * PI * 440.0 * t).sin() * 8000.0) as i16).unwrap();
+        w.write_sample(((2.0 * PI * 660.0 * t).sin() * 8000.0) as i16).unwrap();
+    }
+    w.finalize().unwrap();
+    let m = vox_engine::music::import(&p.audio_dir(), &mpath, &mut |_, _| {}).unwrap();
+    p.set_music(Some(m)).unwrap();
+    let g = compute_gains(&p.timeline, &p.params, &p.report.analysis);
+    p.gain_db = g.gain_db;
+    p.bypass_gain_db = g.bypass_gain_db;
+    let out = dir.path().join("mix.wav");
+    let opt = ExportOptions { channels: 2, bits: 24, processed: true, range: None };
+    vox_engine::project::export_wav_with_music(&p.timeline, p.chain(), p.music.clone(), &out, &opt, &mut |_| {}).unwrap();
+    let mut r = hound::WavReader::open(&out).unwrap();
+    assert_eq!(r.spec().channels, 2);
+    let x: Vec<f32> = r.samples::<i32>().map(|s| s.unwrap() as f32 / 8_388_608.0).collect();
+    let frames = x.len() / 2;
+    assert!((frames as i64 - p.len() as i64).abs() < 10, "same length as the voice");
+    assert!(x.iter().all(|v| v.abs() <= 0.95), "the mix never clips");
+    // L - R cancels the (centred) voice and keeps only the music.
+    let side = |a: usize, b: usize| level_db(&(a..b).map(|i| x[2 * i] - x[2 * i + 1]).collect::<Vec<_>>());
+    let sr = 48_000;
+    let in_voice = side(sr / 2, sr * 2); // 0.5-2 s: speaking
+    let in_pause = side(sr * 34 / 10, sr * 395 / 100); // end of the pause (2.6-4 s)
+    assert!(in_pause > -60.0, "music audible in the pauses ({in_pause:.1} dB)");
+    assert!(in_pause - in_voice > 4.0, "music dips under the voice: pause {in_pause:.1} dB, voice {in_voice:.1} dB");
+    // Removing it deletes its file.
+    p.set_music(None).unwrap();
+    let left = std::fs::read_dir(p.audio_dir()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("music_")).count();
+    assert_eq!(left, 0);
+}

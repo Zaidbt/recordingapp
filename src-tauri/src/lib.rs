@@ -12,7 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 use vox_engine::analysis::find_silences;
-use vox_engine::project::{self, compute_gains, export_wav, import_file, prepare_source, Gains};
+use vox_engine::project::{self, compute_gains, export_wav_with_music, import_file, prepare_source, Gains};
 use vox_engine::{ExportOptions, Params, Project, SR};
 
 use audio_in::{InputDevice, InputEngine};
@@ -58,6 +58,7 @@ impl App {
             c.analysis = p.report.analysis.clone();
             c.gain_db = p.gain_db;
             c.bypass_gain_db = p.bypass_gain_db;
+            c.music = p.music.clone();
         });
     }
 
@@ -273,6 +274,16 @@ struct ProjectView {
     noise: Option<NoiseInfo>,
     /// Ranges with a changed volume: [start, end, gain] (0 = muted).
     gain_regions: Vec<(usize, usize, f32)>,
+    music: Option<MusicView>,
+}
+
+#[derive(Serialize)]
+struct MusicView {
+    name: String,
+    seconds: f32,
+    volume_db: f32,
+    duck_db: f32,
+    looped: bool,
 }
 
 #[derive(Serialize)]
@@ -301,6 +312,13 @@ fn project_view(app: &App) -> R<ProjectView> {
         can_redo: p.can_redo(),
         revision: app.revision.load(Ordering::Relaxed),
         gain_regions: p.timeline.gain_regions(),
+        music: p.music.as_ref().map(|m| MusicView {
+            name: m.settings.name.clone(),
+            seconds: m.settings.frames as f32 / SR as f32,
+            volume_db: m.settings.volume_db,
+            duck_db: m.settings.duck_db,
+            looped: m.settings.looped,
+        }),
         noise: p.noise_profile.as_ref().map(|n| NoiseInfo { seconds: n.seconds, manual: n.manual, applied: p.nr_plan().is_empty() }),
     })
 }
@@ -532,7 +550,7 @@ fn play(app: State<App>, from: usize, to: Option<usize>) -> R<()> {
     }
     let from = if from >= tl.len() { 0 } else { from };
     let to = to.unwrap_or(tl.len());
-    let p = Player::start(tl, from, to, app.live.clone(), None).map_err(err)?;
+    let p = Player::start(tl, from, to, app.live.clone(), None, true).map_err(err)?;
     *app.player.lock() = Some(p);
     Ok(())
 }
@@ -751,7 +769,7 @@ fn noise_preview(app: State<App>, mode: String, at: usize, nr_db: f32, sens: f32
     let mut sources = std::collections::HashMap::new();
     sources.insert(u32::MAX, src);
     let ptl = Arc::new(vox_engine::Timeline::new(vec![vox_engine::Clip::new(u32::MAX, 0, n)], sources));
-    let p = Player::start(ptl, 0, n, app.live.clone(), bypass).map_err(err)?;
+    let p = Player::start(ptl, 0, n, app.live.clone(), bypass, false).map_err(err)?;
     *app.player.lock() = Some(p);
     Ok(())
 }
@@ -1036,10 +1054,10 @@ fn export(app: State<App>, req: ExportReq) -> R<()> {
     let proj = app.project.clone();
     app.run_job("Export", move |prog| {
         // Make sure the loudness is up to date for exactly these settings.
-        let (tl, params, analysis) = {
+        let (tl, params, analysis, music) = {
             let g = proj.read();
             let p = g.as_ref().ok_or("aucun projet")?;
-            (p.timeline.clone(), p.params.clone(), p.report.analysis.clone())
+            (p.timeline.clone(), p.params.clone(), p.report.analysis.clone(), p.music.clone())
         };
         prog("Calcul du volume final", 0.0);
         let gains = compute_gains(&tl, &params, &analysis);
@@ -1053,9 +1071,56 @@ fn export(app: State<App>, req: ExportReq) -> R<()> {
         if path.extension().is_none() {
             path.set_extension("wav");
         }
-        export_wav(&tl, chain, &path, &opt, &mut |f| prog("Export WAV", f)).map_err(err)?;
+        export_wav_with_music(&tl, chain, music, &path, &opt, &mut |f| prog("Export WAV", f)).map_err(err)?;
         Ok(format!("Exporté : {}", path.display()))
     })
+}
+
+// ---------------------------------------------------------------- background music
+
+/// Add (or replace) the background music.
+#[tauri::command]
+fn import_music(app: State<App>, path: String) -> R<()> {
+    app.stop_player();
+    let (proj, live) = (app.project.clone(), app.live.clone());
+    let audio_dir = {
+        let g = proj.read();
+        g.as_ref().ok_or("aucun projet")?.audio_dir()
+    };
+    app.run_job("Ajout de la musique", move |prog| {
+        let m = vox_engine::music::import(&audio_dir, &PathBuf::from(&path), prog).map_err(err)?;
+        let name = m.name.clone();
+        let mut g = proj.write();
+        let p = g.as_mut().ok_or("projet fermé")?;
+        // Keep the user's mix settings when replacing a music.
+        let keep = p.music.as_ref().map(|o| (o.settings.volume_db, o.settings.duck_db, o.settings.looped));
+        p.set_music(Some(m)).map_err(err)?;
+        if let Some((v, d, l)) = keep {
+            p.set_music_mix(v, d, l).map_err(err)?;
+        }
+        live.update(|c| c.music = p.music.clone());
+        Ok(format!("Musique ajoutée : {name} 🎵"))
+    })
+}
+
+#[tauri::command]
+fn set_music_mix(app: State<App>, volume_db: f32, duck_db: f32, looped: bool) -> R<()> {
+    let mut g = app.project.write();
+    let p = g.as_mut().ok_or("aucun projet")?;
+    p.set_music_mix(volume_db, duck_db, looped).map_err(err)?;
+    app.sync_live(p);
+    app.bump();
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_music(app: State<App>) -> R<()> {
+    let mut g = app.project.write();
+    let p = g.as_mut().ok_or("aucun projet")?;
+    p.set_music(None).map_err(err)?;
+    app.sync_live(p);
+    app.bump();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1090,6 +1155,7 @@ pub fn run() {
                         gain_db: 0.0,
                         bypass_gain_db: 0.0,
                         bypass: false,
+                        music: None,
                     }),
                     version: AtomicU64::new(0),
                 }),
@@ -1104,6 +1170,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             home,
+            import_music,
+            set_music_mix,
+            remove_music,
             create_project,
             open_project,
             close_project,

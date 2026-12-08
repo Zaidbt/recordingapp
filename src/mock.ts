@@ -69,8 +69,11 @@ function project(): ProjectView {
     revision,
     noise,
     gain_regions: gains,
+    music,
   };
 }
+
+let music: { name: string; seconds: number; volume_db: number; duck_db: number; looped: boolean } | null = null;
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   const a = args as any;
@@ -256,6 +259,19 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         len -= SR * 41.3;
         revision++;
         return "37 pauses raccourcies, 41.3 s gagnées";
+      case "import_music":
+        music = { name: "lofi_chill.mp3", seconds: 142, volume_db: -12, duck_db: 8, looped: true };
+        message = "Musique ajoutée : lofi_chill.mp3 🎵";
+        revision++;
+        return null;
+      case "set_music_mix":
+        if (music) music = { ...music, volume_db: a.volumeDb, duck_db: a.duckDb, looped: a.looped };
+        revision++;
+        return null;
+      case "remove_music":
+        music = null;
+        revision++;
+        return null;
       case "import_audio":
         message = "Fichier importé.";
         revision++;

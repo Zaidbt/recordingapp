@@ -159,6 +159,11 @@ impl Chain {
         self.ceiling = db_to_lin(p.ceiling_db - 1.0); // margin for inter-sample (true) peaks
     }
 
+    /// Output peak ceiling of the voice (dBFS).
+    pub fn ceiling_db(&self) -> f32 {
+        20.0 * self.ceiling.max(1e-6).log10()
+    }
+
     /// Everything before the loudness gain + limiter.
     #[inline]
     pub fn process_pre(&mut self, raw: f32, clean: f32) -> f32 {

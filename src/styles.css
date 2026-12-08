@@ -1190,3 +1190,10 @@ body.counting .rec-btn { animation: blink 1s infinite; }
 .ns-warn { color: var(--ok); }
 .ns-work { color: var(--teal); }
 .ns-none { color: var(--muted); }
+
+/* Background music dialog */
+.modal.mu { width: min(560px, 94vw); }
+.mu-file { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--panel2, rgba(255,255,255,0.05)); }
+.mu-name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mu-len { color: var(--muted); font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+.mu-check { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-top: 4px; }

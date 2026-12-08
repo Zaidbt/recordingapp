@@ -155,6 +155,7 @@ function showEditor(p: ProjectView) {
       <div class="pname" id="pname"></div>
       <div class="spacer"></div>
       <button class="btn ghost" id="text-toggle" title="Afficher ton texte qui défile pendant l'enregistrement (T)">📜 Texte</button>
+      <button class="btn ghost" id="music-btn" title="Musique de fond sous ta voix (U)">🎵 Musique</button>
       <button class="btn ghost" id="import" title="Importer un fichier audio (wav, mp3, m4a…)">⤓ Importer</button>
       <button class="btn primary" id="export" title="Exporter (Ctrl+E)">⇪ Exporter</button>
     </header>
@@ -285,6 +286,7 @@ function showEditor(p: ProjectView) {
   prompter.show(localStorage.getItem("prompterOn") === "1");
   $("#text-toggle").classList.toggle("on", prompter.visible);
   $("#text-toggle").onclick = toggleText;
+  $("#music-btn").onclick = openMusicDialog;
   call<string>("get_script").then((t) => prompter?.setText(t)).catch(() => {});
   $("#breaths").onclick = findBreaths;
   const br = $<HTMLSelectElement>("#breath-red");
@@ -317,6 +319,13 @@ function showEditor(p: ProjectView) {
 
 function updateProjectInfo() {
   $("#pname").textContent = project.name;
+  const mb = document.querySelector<HTMLElement>("#music-btn");
+  if (mb) {
+    mb.classList.toggle("on", !!project.music);
+    mb.textContent = project.music ? "🎵 Musique ✔" : "🎵 Musique";
+  }
+  const md = document.querySelector<HTMLElement>(".modal.mu");
+  if (md && md.dataset.has !== String(!!project.music)) openMusicDialog();
   $("#t-len").textContent = fmtTime(project.len);
   $<HTMLButtonElement>("#undo").disabled = !project.can_undo;
   $<HTMLButtonElement>("#redo").disabled = !project.can_redo;
@@ -1022,6 +1031,81 @@ function sendParams(manual: boolean) {
   paramTimer = window.setTimeout(() => safe(call("set_params", { params, manual })), 60);
 }
 
+// ---------------------------------------------------------------- background music
+
+async function pickMusic() {
+  if (busy || recording) return;
+  const path = await pickAudioFile();
+  if (!path) return;
+  await safe(call("import_music", { path }));
+}
+
+function openMusicDialog() {
+  document.querySelector(".modal-bg")?.remove();
+  const m = project.music;
+  const modal = h(`<div class="modal-bg"><div class="modal mu" data-has="${!!m}">
+    <h2>🎵 Musique de fond</h2>
+    ${
+      m
+        ? `<div class="mu-file"><span class="mu-name">${esc(m.name)}</span><span class="mu-len">${fmtTime(m.seconds * SR, 0)}</span></div>
+    <div class="nd-slider">
+      <div class="slabel"><span>Volume de la musique</span><span class="sval" id="mu-vol-v"></span></div>
+      <input type="range" id="mu-vol" min="-30" max="0" step="1" value="${m.volume_db}" />
+      <div class="nd-help">Par rapport à ta voix. −12 dB = bien en fond, −20 dB = très discret, 0 = aussi fort que ta voix.</div>
+    </div>
+    <div class="nd-slider">
+      <div class="slabel"><span>Baisse quand tu parles</span><span class="sval" id="mu-duck-v"></span></div>
+      <input type="range" id="mu-duck" min="0" max="20" step="1" value="${m.duck_db}" />
+      <div class="nd-help">La musique se baisse toute seule pendant que tu parles et remonte dans les pauses. 0 = jamais.</div>
+    </div>
+    <label class="mu-check"><input type="checkbox" id="mu-loop" ${m.looped ? "checked" : ""}/> Répéter la musique jusqu'à la fin de ta voix</label>
+    <div class="nd-help">Fondu à l'entrée et fondu de sortie de 3 s à la fin. Lecture (Espace) et export « Traité » incluent la musique, en stéréo.</div>
+    <div class="modal-actions">
+      <button class="btn ghost small" id="mu-remove">🗑 Retirer</button>
+      <button class="btn ghost small" id="mu-change">Changer de musique…</button>
+      <div class="spacer"></div>
+      <button class="btn primary" id="mu-close">OK</button>
+    </div>`
+        : `<div class="nd-sub">Ajoute un fichier (mp3, wav, m4a, flac, ogg). Il est mis au bon volume automatiquement, se baisse quand tu parles, et tourne en boucle jusqu'à la fin.</div>
+    <div class="modal-actions">
+      <div class="spacer"></div>
+      <button class="btn ghost" id="mu-close">Fermer</button>
+      <button class="btn primary" id="mu-pick">🎵 Choisir une musique…</button>
+    </div>`
+    }
+  </div></div>`);
+  document.body.appendChild(modal);
+  const close = () => modal.remove();
+  modal.onclick = (e) => e.target === modal && close();
+  $("#mu-close", modal).onclick = close;
+  if (!m) {
+    $("#mu-pick", modal).onclick = () => pickMusic();
+    return;
+  }
+  $("#mu-change", modal).onclick = () => pickMusic();
+  $("#mu-remove", modal).onclick = () => safe(call("remove_music"));
+  const vol = $<HTMLInputElement>("#mu-vol", modal);
+  const duck = $<HTMLInputElement>("#mu-duck", modal);
+  const loop = $<HTMLInputElement>("#mu-loop", modal);
+  let t = 0;
+  const show = () => {
+    $("#mu-vol-v", modal).textContent = `${vol.value} dB`;
+    $("#mu-duck-v", modal).textContent = Number(duck.value) === 0 ? "jamais" : `−${duck.value} dB`;
+  };
+  const send = () => {
+    show();
+    window.clearTimeout(t);
+    t = window.setTimeout(
+      () => safe(call("set_music_mix", { volumeDb: Number(vol.value), duckDb: Number(duck.value), looped: loop.checked })),
+      80,
+    );
+  };
+  vol.oninput = send;
+  duck.oninput = send;
+  loop.onchange = send;
+  show();
+}
+
 // ---------------------------------------------------------------- import / export
 
 async function importAudio() {
@@ -1126,6 +1210,8 @@ window.addEventListener("keydown", (e) => {
     toggleText();
   } else if ((e.key === "e" || e.key === "E") && !ctrl) {
     openEffects();
+  } else if ((e.key === "u" || e.key === "U") && !ctrl) {
+    openMusicDialog();
   } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && prompter?.visible) {
     e.preventDefault();
     prompter.faster(e.key === "ArrowUp" ? 10 : -10);
