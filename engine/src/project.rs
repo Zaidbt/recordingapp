@@ -168,7 +168,7 @@ impl Project {
             return None;
         }
         // "v2": reduction algorithm version (a new one rebuilds the files).
-        Some(format!("v3_{:.1}_{:.2}_{:x}", self.params.nr_db, self.params.nr_sens, prof.hash()))
+        Some(format!("v4_{:.1}_{:.2}_{:x}", self.params.nr_db, self.params.nr_sens, prof.hash()))
     }
 
     /// Learn the noise print: on [a, b) if given, else automatically on the pauses.
