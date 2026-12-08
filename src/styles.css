@@ -1017,3 +1017,13 @@ body.busy .rec-btn {
 .noise-sub b { color: #ffb86b; font-weight: 600; }
 .noise-tip { font-size: 12px; opacity: 0.6; margin: 6px 0; }
 .noise-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.small-select {
+  height: 28px;
+  padding: 0 6px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: #1b1f27;
+  color: inherit;
+  border: 1px solid #2c313c;
+}

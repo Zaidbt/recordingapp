@@ -300,6 +300,22 @@ impl Project {
         }
     }
 
+    /// Set the volume of [a, b) (0 = mute, 1 = normal).
+    pub fn set_gain(&mut self, a: usize, b: usize, gain: f32) {
+        if b > a {
+            let c = self.timeline.with_gain(a, b, gain);
+            self.apply_clips(c, true);
+        }
+    }
+
+    /// Turn down every range at once (one undo step).
+    pub fn set_gains_ranges(&mut self, ranges: &[(usize, usize)], gain: f32) {
+        if !ranges.is_empty() {
+            let c = self.timeline.with_gains(ranges, gain);
+            self.apply_clips(c, true);
+        }
+    }
+
     /// Keep only [a, b).
     pub fn crop(&mut self, a: usize, b: usize) {
         if b > a {
@@ -313,7 +329,7 @@ impl Project {
     /// ("punch & roll": go back before a mistake and record over it).
     pub fn add_source(&mut self, src: PreparedSource, at: usize, replace_after: bool) {
         let s = Arc::new(src.source);
-        let clip = Clip { source: s.meta.id, start: 0, end: s.len() };
+        let clip = Clip::new(s.meta.id, 0, s.len());
         let mut t = (*self.timeline).clone();
         t.sources.insert(s.meta.id, s);
         self.timeline = Arc::new(t);

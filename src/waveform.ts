@@ -28,6 +28,8 @@ export class Waveform {
   playPos: number | null = null;
   editPoints: number[] = [];
   silences: number[] | null = null;
+  /** Ranges with lowered volume: [start, end, gain] (0 = muted). */
+  gains: [number, number, number][] = [];
   live: { peaks: number[]; seconds: number } | null = null;
   onChange: () => void = () => {};
 
@@ -314,6 +316,22 @@ export class Waveform {
         const y0 = Math.max(ruler, mid - hi * amp);
         const y1 = Math.min(H, mid - lo * amp);
         g.fillRect(x, y0, Math.max(1, pxPerCol), Math.max(1, y1 - y0));
+      }
+    }
+    // Muted / turned-down ranges: waveform greyed out, bar + icon at the bottom.
+    for (const [a, b, gn] of this.gains) {
+      const x0 = sx(a);
+      const x1 = sx(b);
+      if (x1 < 0 || x0 > W) continue;
+      g.fillStyle = gn === 0 ? "rgba(17,19,25,0.78)" : "rgba(17,19,25,0.55)";
+      g.fillRect(x0, ruler, x1 - x0, H - ruler);
+      g.fillStyle = gn === 0 ? "rgba(160,170,190,0.85)" : "rgba(120,160,255,0.75)";
+      g.fillRect(x0, H - 4 * dpr, Math.max(1, x1 - x0), 4 * dpr);
+      if (x1 - x0 > 22 * dpr) {
+        g.font = `${12 * dpr}px system-ui, sans-serif`;
+        g.textAlign = "center";
+        g.fillText(gn === 0 ? "🔇" : "🔉", (x0 + x1) / 2, H - 12 * dpr);
+        g.textAlign = "left";
       }
     }
     if (this.len === 0) {

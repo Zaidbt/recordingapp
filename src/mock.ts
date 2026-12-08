@@ -14,6 +14,7 @@ let livePeaks: number[] = [];
 let message: string | null = null;
 let undo: number[] = [];
 let redo: number[] = [];
+let gains: [number, number, number][] = [];
 let noise: { seconds: number; manual: boolean; applied: boolean } | null = { seconds: 9.4, manual: false, applied: true };
 
 const params: Params = {
@@ -67,6 +68,7 @@ function project(): ProjectView {
     can_redo: redo.length > 0,
     revision,
     noise,
+    gain_regions: gains,
   };
 }
 
@@ -161,6 +163,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         Object.assign(params, a.params);
         revision++;
         return null;
+      case "toggle_mute":
+        gains.push([a.start, a.end, 0]);
+        revision++;
+        return "Sélection rendue muette" as T;
+      case "find_breaths": {
+        const g = a.reduceDb >= 60 ? 0 : Math.pow(10, -a.reduceDb / 20);
+        for (let t = 7; t < len / SR; t += 9) gains.push([t * SR, (t + 0.4) * SR, g]);
+        message = `${gains.length} respirations baissées`;
+        revision++;
+        return null as T;
+      }
       case "learn_noise":
         noise = { seconds: a.start == null ? 9.4 : (a.end - a.start) / SR, manual: a.start != null, applied: true };
         if (params.nr_db === 0) params.nr_db = 14;

@@ -178,3 +178,74 @@ fn noise_print_removes_room_noise_and_keeps_voice() {
 fn drop_project(p: Project) {
     drop(p);
 }
+
+#[test]
+fn mute_keeps_length_and_undoes() {
+    let (dir, mut p) = project_with(6.0, 48_000);
+    let sr = 48_000usize;
+    let len = p.len();
+    p.set_gain(sr, 2 * sr, 0.0);
+    assert_eq!(p.len(), len, "muting never changes the duration");
+    assert_eq!(p.timeline.gain_regions(), vec![(sr, 2 * sr, 0.0)]);
+    let mut d = vec![0f32; sr];
+    let mut w = vec![0f32; sr];
+    p.timeline.render(sr, &mut d, &mut w);
+    // Silent after the 10 ms ramp, and before the ramp back up.
+    assert!(d[500..].iter().all(|v| *v == 0.0));
+    p.save().unwrap();
+    drop(p);
+    let mut p = Project::open(dir.path()).unwrap();
+    assert_eq!(p.timeline.gain_regions().len(), 1, "mute is saved");
+    assert!(p.timeline.mean_gain(sr, 2 * sr) < 0.01);
+    p.set_gain(sr, 2 * sr, 1.0);
+    assert!(p.undo(), "unmute can be undone");
+    assert!(p.timeline.mean_gain(sr, 2 * sr) < 0.01);
+    assert!(p.redo());
+    assert!(p.timeline.gain_regions().is_empty());
+    assert_eq!(p.timeline.clips.len(), 1, "unmuted clips merge back");
+}
+
+#[test]
+fn breaths_between_phrases_are_found() {
+    let sr = 48_000usize;
+    let mut x = fake_voice(16.0, 48_000);
+    // Add an inhale (filtered noise, 350 ms, 20 dB under the voice) at the end of each pause.
+    let mut seed = 99u32;
+    let mut lp = vox_engine::dsp::Biquad::identity();
+    lp.set_lowpass(2500.0, 0.7);
+    let mut hp = vox_engine::dsp::Biquad::identity();
+    hp.set_highpass(500.0, 0.7);
+    let mut truth = Vec::new();
+    for k in 0..3 {
+        let end = (4 * (k + 1)) * sr - sr / 20;
+        let start = end - sr * 35 / 100;
+        for i in start..end {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
+            let t = (i - start) as f32 / (end - start) as f32;
+            x[i] += 0.03 * (PI * t).sin() * hp.process(lp.process(n));
+        }
+        truth.push((start, end));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::create(dir.path(), "b").unwrap();
+    let take = dir.path().join("take.f32");
+    let mut w = F32Writer::create(&take).unwrap();
+    w.write(&x).unwrap();
+    w.finish().unwrap();
+    let id = p.reserve_id();
+    let src = prepare_source(&p.audio_dir(), id, "take", &take, 48_000, &mut |_, _| {}).unwrap();
+    p.add_source(src, 0, false);
+    let found = vox_engine::breath::find(&p.timeline, None);
+    for (a, b) in &truth {
+        assert!(found.iter().any(|(s, e)| s < b && e > a), "breath at {:.2} s not found: {found:?}", *a as f32 / sr as f32);
+    }
+    // Nothing inside the syllables.
+    for (s, e) in &found {
+        let mid = (s + e) / 2 % (4 * sr);
+        assert!(mid > sr * 26 / 10, "false breath at {:.2} s", *s as f32 / sr as f32);
+    }
+    // "Like this one": learning from the first finds the others.
+    let like = vox_engine::breath::find(&p.timeline, Some(truth[0]));
+    assert!(truth.iter().all(|(a, b)| like.iter().any(|(s, e)| s < b && e > a)), "{like:?}");
+}

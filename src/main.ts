@@ -180,13 +180,19 @@ function showEditor(p: ProjectView) {
       <div class="edit-bar">
         <button class="btn small" id="cut" title="Supprimer la sélection (Suppr)">✂ Couper</button>
         <button class="btn small" id="crop" title="Garder seulement la sélection">⌗ Garder</button>
-        <button class="btn small" id="undo" title="Annuler (Ctrl+Z)">↶ Annuler</button>
-        <button class="btn small" id="redo" title="Rétablir (Ctrl+Y)">↷ Rétablir</button>
+        <button class="btn small" id="mute" title="Rendre la sélection muette, sans changer la durée (M). Encore une fois = rétablir le son.">🔇 Muet</button>
+        <button class="btn small" id="undo" title="Annuler (Ctrl+Z)">↶</button>
+        <button class="btn small" id="redo" title="Rétablir (Ctrl+Y)">↷</button>
         <span class="divider"></span>
-        <button class="btn small accent" id="silences" title="Raccourcir automatiquement les pauses trop longues">⏱ Raccourcir les pauses</button>
+        <button class="btn small accent" id="silences" title="Raccourcir automatiquement les pauses trop longues">⏱ Pauses</button>
         <span class="sil-opts">
           &gt; <input type="number" id="sil-max" min="0.3" max="5" step="0.1" title="Les pauses plus longues que ça…" /> s → <input type="number" id="sil-keep" min="0.1" max="2" step="0.05" title="…sont raccourcies à cette durée" /> s
         </span>
+        <span class="divider"></span>
+        <button class="btn small accent" id="breaths" title="Trouve les respirations et les baisse (B)">🌬 Respirations</button>
+        <select id="breath-red" class="small-select" title="Ce qu'on fait des respirations trouvées">
+          <option value="12">-12 dB</option><option value="20">-20 dB</option><option value="99">muettes</option>
+        </select>
         <div class="spacer"></div>
         <span class="sel-info" id="sel-info"></span>
         <button class="btn small ghost" id="zoom-out" title="Dézoomer (-)">−</button>
@@ -199,7 +205,7 @@ function showEditor(p: ProjectView) {
 
     <footer class="statusbar">
       <div class="job" id="job"><div class="job-bar"><div id="job-fill"></div></div><span id="job-label"></span></div>
-      <div class="keys">Espace lecture · R enregistrer · glisser = sélection · Suppr couper · Ctrl+Z annuler · molette = zoom · Maj+molette = défiler · A avant/après</div>
+      <div class="keys">Espace lecture · R enregistrer · glisser = sélection · Suppr couper · M muet · B respirations · Ctrl+Z annuler · molette = zoom · Maj+molette = défiler · A avant/après</div>
     </footer>
   </div>`);
   app.appendChild(el);
@@ -207,6 +213,7 @@ function showEditor(p: ProjectView) {
   wave = new Waveform($<HTMLCanvasElement>("#main"), $<HTMLCanvasElement>("#overview"));
   wave.onChange = updateSelectionInfo;
   wave.setLength(p.len, p.edit_points);
+  wave.gains = p.gain_regions;
   wave.showAll();
 
   $("#home").onclick = async () => {
@@ -235,6 +242,11 @@ function showEditor(p: ProjectView) {
   };
   $("#cut").onclick = cutSelection;
   $("#crop").onclick = cropSelection;
+  $("#mute").onclick = muteSelection;
+  $("#breaths").onclick = findBreaths;
+  const br = $<HTMLSelectElement>("#breath-red");
+  br.value = localStorage.getItem("breathRed") ?? "20";
+  br.onchange = () => localStorage.setItem("breathRed", br.value);
   $("#undo").onclick = () => doEdit("undo");
   $("#redo").onclick = () => doEdit("redo");
   $("#zoom-in").onclick = () => wave.zoom(0.5);
@@ -273,6 +285,13 @@ function updateSelectionInfo() {
   $("#sel-info").textContent = s ? `Sélection ${fmtTime(s.a)} → ${fmtTime(s.b)} (${((s.b - s.a) / SR).toFixed(2)} s)` : `Curseur ${fmtTime(wave.cursor)}`;
   $<HTMLButtonElement>("#cut").disabled = !s;
   $<HTMLButtonElement>("#crop").disabled = !s;
+  $<HTMLButtonElement>("#mute").disabled = !s;
+  const bb = $<HTMLButtonElement>("#breaths");
+  const ex = s && s.b - s.a >= 0.1 * SR && s.b - s.a <= 3 * SR;
+  bb.textContent = ex ? "🌬 Sons similaires" : "🌬 Respirations";
+  bb.title = ex
+    ? "Cherche dans tout l'enregistrement les sons qui ressemblent à ta sélection (une respiration) et les baisse (B)"
+    : "Trouve automatiquement les respirations et les baisse (B). Astuce : sélectionne une respiration d'abord pour chercher celles qui lui ressemblent.";
   updateNoiseButton();
   if (!playing) $("#t-now").textContent = fmtTime(wave.cursor);
 }
@@ -283,6 +302,8 @@ async function refreshProject() {
   const paramsChanged = JSON.stringify(p.params) !== JSON.stringify(project.params) || JSON.stringify(p.noise) !== JSON.stringify(project.noise);
   project = p;
   if (lenChanged) wave.setLength(p.len, p.edit_points);
+  wave.gains = p.gain_regions;
+  wave.invalidate();
   updateProjectInfo();
   if (paramsChanged) renderPanel();
   else updatePanelInfo();
@@ -507,6 +528,22 @@ async function cutSelection() {
   wave.sel = null;
   wave.cursor = s.a;
   await doEdit("delete_range", { start: Math.round(s.a), end: Math.round(s.b) });
+}
+
+async function muteSelection() {
+  const s = wave.sel;
+  if (!s || s.b - s.a < 10) return toast("Sélectionne d'abord le passage à rendre muet.", "error");
+  await doEdit("toggle_mute", { start: Math.round(s.a), end: Math.round(s.b) });
+}
+
+async function findBreaths() {
+  if (project.len === 0) return toast("Enregistre d'abord un peu de voix.", "error");
+  if (busy || recording) return toast("Patiente : une opération est en cours.", "error");
+  const s = wave.sel;
+  const ex = s && s.b - s.a >= 0.1 * SR && s.b - s.a <= 3 * SR;
+  const reduceDb = Number($<HTMLSelectElement>("#breath-red").value);
+  if (ex) wave.sel = null;
+  await safe(call("find_breaths", { start: ex ? Math.round(s!.a) : null, end: ex ? Math.round(s!.b) : null, reduceDb }));
 }
 
 async function cropSelection() {
@@ -779,6 +816,10 @@ window.addEventListener("keydown", (e) => {
     wave.zoom(2);
   } else if (e.key === "0") {
     wave.showAll();
+  } else if ((e.key === "m" || e.key === "M") && !ctrl) {
+    muteSelection();
+  } else if ((e.key === "b" || e.key === "B") && !ctrl) {
+    findBreaths();
   } else if (e.key === "a" || e.key === "A") {
     setBypass(!bypass);
   } else if (e.key === "Escape") {

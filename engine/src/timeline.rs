@@ -12,14 +12,31 @@ use crate::source::Source;
 /// Short fade at every edit point so cuts never click (4 ms).
 pub const FADE: usize = 192;
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
     pub source: u32,
     pub start: usize,
     pub end: usize,
+    /// Volume of this piece (1 = normal, 0 = muted, e.g. a breath turned down).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub gain: f32,
 }
 
+fn one() -> f32 {
+    1.0
+}
+
+fn is_one(g: &f32) -> bool {
+    *g == 1.0
+}
+
+/// Gain changes inside a recording are ramped over 10 ms (no clicks).
+pub const GAIN_RAMP: usize = 480;
+
 impl Clip {
+    pub fn new(source: u32, start: usize, end: usize) -> Self {
+        Self { source, start, end, gain: 1.0 }
+    }
     pub fn len(&self) -> usize {
         self.end - self.start
     }
@@ -35,8 +52,14 @@ pub struct Timeline {
     pub sources: HashMap<u32, Arc<Source>>,
 }
 
-fn contiguous(a: &Clip, b: &Clip) -> bool {
+/// b follows a without a cut (same recording, next sample).
+fn adjacent(a: &Clip, b: &Clip) -> bool {
     a.source == b.source && a.end == b.start
+}
+
+/// Adjacent with the same volume: can be merged into one clip.
+fn contiguous(a: &Clip, b: &Clip) -> bool {
+    adjacent(a, b) && a.gain == b.gain
 }
 
 impl Timeline {
@@ -132,9 +155,11 @@ impl Timeline {
             let take = (clen - in_clip).min(n - w);
             let src = &self.sources[&c.source];
             let (sr, sc, so) = if base { (src.raw(), src.clean(), src.raw()) } else { (src.dry(), src.wet(), src.raw()) };
-            let fade_in = ci == 0 || !contiguous(&self.clips[ci - 1], &c);
-            let fade_out = ci + 1 == self.clips.len() || !contiguous(&c, &self.clips[ci + 1]);
+            let prev_gain = if ci > 0 && adjacent(&self.clips[ci - 1], &c) { Some(self.clips[ci - 1].gain) } else { None };
+            let fade_in = prev_gain.is_none();
+            let fade_out = ci + 1 == self.clips.len() || !adjacent(&c, &self.clips[ci + 1]);
             let f = FADE.min(clen / 2).max(1);
+            let fr = GAIN_RAMP.min(clen).max(1);
             for k in 0..take {
                 let j = in_clip + k;
                 let s = c.start + j;
@@ -145,6 +170,10 @@ impl Timeline {
                 if fade_out && clen - j <= f {
                     g = g.min((clen - j) as f32 / f as f32);
                 }
+                g *= match prev_gain {
+                    Some(pg) if j < fr => pg + (c.gain - pg) * (j as f32 + 0.5) / fr as f32,
+                    _ => c.gain,
+                };
                 raw[w + k] = sr[s] * g;
                 clean[w + k] = sc[s] * g;
                 if let Some(o) = orig.as_deref_mut() {
@@ -214,10 +243,60 @@ impl Timeline {
             let s = a.max(off);
             let e = b.min(off + c.len());
             if e > s {
-                out.push(Clip { source: c.source, start: c.start + (s - off), end: c.start + (e - off) });
+                out.push(Clip { start: c.start + (s - off), end: c.start + (e - off), ..*c });
             }
         }
         out
+    }
+
+    /// New clip list where [a, b) plays at volume `gain` (0 = muted).
+    pub fn with_gain(&self, a: usize, b: usize, gain: f32) -> Vec<Clip> {
+        let mut out = self.slice(0, a);
+        out.extend(self.slice(a, b).into_iter().map(|c| Clip { gain, ..c }));
+        out.extend(self.slice(b, self.len()));
+        out
+    }
+
+    /// Same, for many ranges at once (sorted, non-overlapping).
+    pub fn with_gains(&self, ranges: &[(usize, usize)], gain: f32) -> Vec<Clip> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        for &(a, b) in ranges {
+            let (a, b) = (a.max(pos), b.min(self.len()));
+            if b <= a {
+                continue;
+            }
+            out.extend(self.slice(pos, a));
+            out.extend(self.slice(a, b).into_iter().map(|c| Clip { gain, ..c }));
+            pos = b;
+        }
+        out.extend(self.slice(pos, self.len()));
+        out
+    }
+
+    /// Ranges whose volume is changed: (start, end, gain), for display.
+    pub fn gain_regions(&self) -> Vec<(usize, usize, f32)> {
+        let mut out: Vec<(usize, usize, f32)> = Vec::new();
+        for (i, c) in self.clips.iter().enumerate() {
+            if c.gain != 1.0 {
+                let (a, b) = (self.offsets[i], self.offsets[i + 1]);
+                match out.last_mut() {
+                    Some(l) if l.1 == a && l.2 == c.gain => l.1 = b,
+                    _ => out.push((a, b, c.gain)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Average volume of [a, b) (1 = untouched), to toggle mute.
+    pub fn mean_gain(&self, a: usize, b: usize) -> f32 {
+        let cl = self.slice(a, b);
+        let n: usize = cl.iter().map(|c| c.len()).sum();
+        if n == 0 {
+            return 1.0;
+        }
+        cl.iter().map(|c| c.gain * c.len() as f32).sum::<f32>() / n as f32
     }
 
     /// New clip list with [a, b) removed.

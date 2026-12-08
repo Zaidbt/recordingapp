@@ -5,6 +5,7 @@
 //! for playback and offline for export.
 
 pub mod analysis;
+pub mod breath;
 pub mod chain;
 pub mod denoise;
 pub mod dsp;

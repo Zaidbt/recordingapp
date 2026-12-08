@@ -83,6 +83,7 @@ export interface ProjectView {
   can_redo: boolean;
   revision: number;
   noise: NoiseInfo | null;
+  gain_regions: [number, number, number][];
 }
 
 export interface NoiseInfo {

@@ -237,6 +237,8 @@ struct ProjectView {
     can_redo: bool,
     revision: u64,
     noise: Option<NoiseInfo>,
+    /// Ranges with a changed volume: [start, end, gain] (0 = muted).
+    gain_regions: Vec<(usize, usize, f32)>,
 }
 
 #[derive(Serialize)]
@@ -264,6 +266,7 @@ fn project_view(app: &App) -> R<ProjectView> {
         can_undo: p.can_undo(),
         can_redo: p.can_redo(),
         revision: app.revision.load(Ordering::Relaxed),
+        gain_regions: p.timeline.gain_regions(),
         noise: p.noise_profile.as_ref().map(|n| NoiseInfo { seconds: n.seconds, manual: n.manual, applied: p.nr_plan().is_empty() }),
     })
 }
@@ -641,6 +644,64 @@ fn delete_range(app: State<App>, start: usize, end: usize) -> R<String> {
     })
 }
 
+/// Mute [start, end), or give it its sound back if it is already muted.
+#[tauri::command]
+fn toggle_mute(app: State<App>, start: usize, end: usize) -> R<String> {
+    edit(&app, |p| {
+        if p.timeline.mean_gain(start, end) < 0.5 {
+            p.set_gain(start, end, 1.0);
+            "Son rétabli sur la sélection".into()
+        } else {
+            p.set_gain(start, end, 0.0);
+            format!("{:.2} s rendues muettes", (end - start) as f32 / SR as f32)
+        }
+    })
+}
+
+/// Find the breaths (automatically, or like the example in [start, end))
+/// and turn them down by `reduce_db` (>= 60 = mute). One undo step.
+#[tauri::command]
+fn find_breaths(app: State<App>, start: Option<usize>, end: Option<usize>, reduce_db: f32) -> R<()> {
+    app.stop_player();
+    let example = match (start, end) {
+        (Some(a), Some(b)) if b > a + SR as usize / 10 => Some((a, b)),
+        _ => None,
+    };
+    let tl = {
+        let g = app.project.read();
+        let p = g.as_ref().ok_or("aucun projet")?;
+        if p.is_empty() {
+            return Err("Enregistre d'abord un peu de voix.".into());
+        }
+        p.timeline.clone()
+    };
+    let proj = app.project.clone();
+    let sched = GainsScheduler::from(&*app);
+    app.run_job("Recherche des respirations", move |prog| {
+        prog("Recherche des respirations", 0.1);
+        let found = vox_engine::breath::find(&tl, example);
+        let mut g = proj.write();
+        let p = g.as_mut().ok_or("projet fermé")?;
+        if !Arc::ptr_eq(&p.timeline, &tl) {
+            return Err("le projet a changé pendant la recherche, relance-la.".into());
+        }
+        if found.is_empty() {
+            return Ok(if example.is_some() {
+                "Aucun son ressemblant à ta sélection trouvé.".into()
+            } else {
+                "Aucune respiration trouvée. Astuce : sélectionne une respiration et relance pour chercher celles qui lui ressemblent.".into()
+            });
+        }
+        let gain = if reduce_db >= 60.0 { 0.0 } else { 10f32.powf(-reduce_db / 20.0) };
+        p.set_gains_ranges(&found, gain);
+        p.save().map_err(err)?;
+        drop(g);
+        sched.schedule(300);
+        let what = if gain == 0.0 { "rendues muettes".to_string() } else { format!("baissées de {reduce_db:.0} dB") };
+        Ok(format!("{} respirations {what} (en gris sur l'onde). Ctrl+Z pour annuler.", found.len()))
+    })
+}
+
 #[tauri::command]
 fn crop(app: State<App>, start: usize, end: usize) -> R<String> {
     edit(&app, |p| {
@@ -822,6 +883,8 @@ pub fn run() {
             set_params,
             run_auto,
             learn_noise,
+            toggle_mute,
+            find_breaths,
             apply_nr,
             delete_range,
             crop,
