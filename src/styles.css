@@ -617,7 +617,12 @@ body.recording .rec-overlay {
   padding: 8px 12px;
   border-top: 1px solid var(--line);
   background: var(--bg2);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.edit-bar .btn {
+  flex-shrink: 0;
 }
 
 .divider {
@@ -630,6 +635,8 @@ body.recording .rec-overlay {
 .sil-opts {
   color: var(--muted);
   font-size: 12.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sil-opts input {
@@ -638,6 +645,10 @@ body.recording .rec-overlay {
 }
 
 .sel-info {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--muted);
   font-family: ui-monospace, Consolas, monospace;
   font-size: 12.5px;

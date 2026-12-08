@@ -445,7 +445,7 @@ async function toggleRecord() {
     replace = true;
   }
   livePeaks = [];
-  const ok = await safe(call("record_start", { at, replaceAfter: replace }));
+  const ok = await safe(call("record_start", { at: Math.round(at), replaceAfter: replace }));
   if (ok !== undefined) {
     recording = true;
     document.body.classList.add("recording");
@@ -456,8 +456,8 @@ async function toggleRecord() {
 
 async function startPlay() {
   const s = wave.sel;
-  const from = s ? s.a : wave.cursor >= project.len ? 0 : wave.cursor;
-  const to = s ? s.b : null;
+  const from = Math.round(s ? s.a : wave.cursor >= project.len ? 0 : wave.cursor);
+  const to = s ? Math.round(s.b) : null;
   const ok = await safe(call("play", { from, to }));
   if (ok !== undefined) {
     playing = true;
@@ -471,7 +471,7 @@ async function stopPlay(rewind: boolean) {
   const pos = await call<number>("stop");
   playing = false;
   $("#play").textContent = "▶";
-  if (!rewind && !wave.sel) wave.cursor = Math.min(pos, project.len);
+  if (!rewind && !wave.sel) wave.cursor = Math.round(Math.min(pos, project.len));
   wave.playPos = null;
   wave.invalidate();
   updateSelectionInfo();
@@ -642,7 +642,7 @@ async function importAudio() {
   if (busy || recording) return;
   const path = await pickAudioFile();
   if (!path) return;
-  await safe(call("import_audio", { path, at: project.len }));
+  await safe(call("import_audio", { path, at: Math.round(project.len) }));
 }
 
 async function openExport() {
@@ -747,7 +747,7 @@ window.addEventListener("keydown", (e) => {
     wave.setView(project.len - wave.span() * 0.9, project.len + wave.span() * 0.1);
   } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
     const d = (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 5 : 1) * SR;
-    wave.cursor = Math.max(0, Math.min(project.len, wave.cursor + d));
+    wave.cursor = Math.round(Math.max(0, Math.min(project.len, wave.cursor + d)));
     wave.follow(wave.cursor);
     wave.invalidate();
     updateSelectionInfo();

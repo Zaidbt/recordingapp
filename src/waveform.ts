@@ -134,7 +134,7 @@ export class Waveform {
   private xToS(clientX: number): number {
     const r = this.main.getBoundingClientRect();
     const f = (clientX - r.left) / r.width;
-    return Math.max(0, Math.min(this.len, this.start + f * this.span()));
+    return Math.round(Math.max(0, Math.min(this.len, this.start + f * this.span())));
   }
 
   setView(start: number, end: number) {
@@ -219,6 +219,15 @@ export class Waveform {
     this.setView(c - this.span() / 2, c + this.span() / 2);
   }
 
+  /** Display gain so quiet recordings still fill the view (max x8). */
+  private vscale(): number {
+    const o = this.overview;
+    if (!o) return 1;
+    let m = 0;
+    for (const v of o.data) m = Math.max(m, Math.abs(v));
+    return m > 0 ? Math.min(8, 0.92 / m) : 1;
+  }
+
   private draw() {
     this.drawOverview();
     if (this.live) return this.drawLive();
@@ -229,7 +238,7 @@ export class Waveform {
     const dpr = window.devicePixelRatio || 1;
     const ruler = 22 * dpr;
     const mid = ruler + (H - ruler) / 2;
-    const amp = (H - ruler) / 2 - 6 * dpr;
+    const amp = ((H - ruler) / 2 - 6 * dpr) * this.vscale();
     const sx = (s: number) => ((s - this.start) / this.span()) * W;
     g.clearRect(0, 0, W, H);
     g.fillStyle = "#111318";
@@ -302,8 +311,8 @@ export class Waveform {
         const hi = p.data[2 * i + 1];
         const x = x0 + i * pxPerCol;
         if (x < -pxPerCol || x > W) continue;
-        const y0 = mid - Math.min(1, hi) * amp;
-        const y1 = mid - Math.max(-1, lo) * amp;
+        const y0 = Math.max(ruler, mid - hi * amp);
+        const y1 = Math.min(H, mid - lo * amp);
         g.fillRect(x, y0, Math.max(1, pxPerCol), Math.max(1, y1 - y0));
       }
     }
@@ -364,16 +373,18 @@ export class Waveform {
   }
 
   private drawLive() {
+    const live = this.live!;
     const c = this.main;
     const g = c.getContext("2d")!;
     const W = c.width;
     const H = c.height;
     const dpr = window.devicePixelRatio || 1;
     const mid = H / 2;
-    const amp = H / 2 - 10 * dpr;
+    let lm = 0;
+    for (let i = Math.max(0, live.peaks.length - 6000); i < live.peaks.length; i++) lm = Math.max(lm, Math.abs(live.peaks[i]));
+    const amp = (H / 2 - 10 * dpr) * Math.min(8, Math.max(1, 0.9 / Math.max(lm, 1e-3)));
     g.fillStyle = "#160f12";
     g.fillRect(0, 0, W, H);
-    const live = this.live!;
     const n = live.peaks.length / 2;
     const show = 30 * 100; // last 30 s (10 ms blocks)
     const first = Math.max(0, n - show);
@@ -383,8 +394,8 @@ export class Waveform {
       const x = (i - first) * colW;
       const hi = live.peaks[2 * i + 1];
       const lo = live.peaks[2 * i];
-      const y0 = mid - Math.min(1, hi) * amp;
-      const y1 = mid - Math.max(-1, lo) * amp;
+      const y0 = Math.max(0, mid - hi * amp);
+      const y1 = Math.min(H, mid - lo * amp);
       g.fillRect(x, y0, Math.max(1, colW), Math.max(1, y1 - y0));
     }
     g.strokeStyle = "rgba(255,90,110,0.25)";
@@ -404,13 +415,14 @@ export class Waveform {
     const total = Math.max(this.len, SR * 5);
     const o = this.overview;
     if (o) {
+      const k = this.vscale();
       g.fillStyle = "#3a5f5a";
       const cw = ((o.end - o.start) / total) * (W / o.cols);
       for (let i = 0; i < o.cols; i++) {
         const hi = o.data[2 * i + 1];
         const lo = o.data[2 * i];
-        const y0 = H / 2 - Math.min(1, hi) * (H / 2 - 2);
-        const y1 = H / 2 - Math.max(-1, lo) * (H / 2 - 2);
+        const y0 = H / 2 - Math.min(1, hi * k) * (H / 2 - 2);
+        const y1 = H / 2 - Math.max(-1, lo * k) * (H / 2 - 2);
         g.fillRect(i * cw, y0, Math.max(1, cw), Math.max(1, y1 - y0));
       }
     }
