@@ -242,6 +242,7 @@ function showEditor(p: ProjectView) {
   wave.onChange = updateSelectionInfo;
   wave.setLength(p.len, p.edit_points);
   wave.gains = p.gain_regions;
+  wave.clicks = p.clicks;
   wave.showAll();
 
   $("#home").onclick = async () => {

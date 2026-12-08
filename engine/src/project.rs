@@ -11,6 +11,7 @@ use crate::analysis::{self, Report};
 use crate::chain::{Analysis, Chain, Params};
 use crate::dsp::Limiter;
 use crate::io;
+use crate::declick;
 use crate::music::{MusicMix, MusicSettings, MusicTrack};
 use crate::noiseprint::{self, NoiseProfile};
 use crate::source::{F32Writer, Source, SourceMeta};
@@ -178,14 +179,19 @@ impl Project {
         }
     }
 
-    /// Settings fingerprint of the noise-print reduction (None = off).
+    /// Settings fingerprint of the cleaned files (de-click + noise print;
+    /// None = both off, the chain reads the original files).
     pub fn nr_key(&self) -> Option<String> {
-        let prof = self.noise_profile.as_ref()?;
-        if self.params.nr_db <= 0.05 {
+        let nr = match &self.noise_profile {
+            Some(prof) if self.params.nr_db > 0.05 => Some(format!("{:.1}_{:.2}_{:x}", self.params.nr_db, self.params.nr_sens, prof.hash())),
+            _ => None,
+        };
+        let dc = (self.params.declick > 0.05).then(|| format!("{:.1}", self.params.declick));
+        if nr.is_none() && dc.is_none() {
             return None;
         }
-        // "v2": reduction algorithm version (a new one rebuilds the files).
-        Some(format!("v4_{:.1}_{:.2}_{:x}", self.params.nr_db, self.params.nr_sens, prof.hash()))
+        // "v5": algorithm version (a new one rebuilds the files).
+        Some(format!("v5_nr{}_dc{}", nr.unwrap_or_else(|| "off".into()), dc.unwrap_or_else(|| "off".into())))
     }
 
     /// Learn the noise print: on [a, b) if given, else automatically on the pauses.
@@ -215,7 +221,8 @@ impl Project {
         NrPlan {
             audio_dir: self.audio_dir(),
             key,
-            profile: self.noise_profile.clone(),
+            profile: if self.params.nr_db > 0.05 { self.noise_profile.clone() } else { None },
+            declick: self.params.declick,
             nr_db: self.params.nr_db,
             sens: self.params.nr_sens,
             todo,
@@ -362,6 +369,7 @@ impl Project {
             nr_clean_file: None,
             nr_key: None,
             baked: true,
+            clicks: vec![],
         };
         let src = Arc::new(Source::open(&dir, meta)?);
         let mut t = (*self.timeline).clone();
@@ -475,6 +483,24 @@ impl Project {
         self.bypass_gain_db = g.bypass_gain_db;
         self.lufs = g.lufs;
         self.loudness_valid = true;
+    }
+
+    /// Repaired mouth clicks, as timeline positions (for the waveform).
+    pub fn click_marks(&self) -> Vec<usize> {
+        let tl = &self.timeline;
+        let mut out = Vec::new();
+        for (i, c) in tl.clips.iter().enumerate() {
+            let Some(src) = tl.sources.get(&c.source) else { continue };
+            let off = tl.edit_points()[i];
+            for &k in &src.meta.clicks {
+                let k = k as usize;
+                if k >= c.start && k < c.end {
+                    out.push(off + k - c.start);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// Replace (or remove) the background music. Unused files are deleted.
@@ -776,7 +802,7 @@ pub fn prepare_source(
         crate::denoise::denoise(x, &mut w, &mut |f| progress("Réduction de bruit (IA)", f))?;
         w.finish()?;
     }
-    let meta = SourceMeta { id, name: name.to_string(), len: 0, raw_file, clean_file, nr_file: None, nr_clean_file: None, nr_key: None, baked: false };
+    let meta = SourceMeta { id, name: name.to_string(), len: 0, raw_file, clean_file, nr_file: None, nr_clean_file: None, nr_key: None, baked: false, clicks: vec![] };
     Ok(PreparedSource { source: Source::open(audio_dir, meta)? })
 }
 
@@ -816,6 +842,7 @@ pub struct NrPlan {
     pub profile: Option<NoiseProfile>,
     pub nr_db: f32,
     pub sens: f32,
+    pub declick: f32,
     pub todo: Vec<Arc<Source>>,
 }
 
@@ -831,39 +858,61 @@ impl NrPlan {
         for (i, src) in self.todo.iter().enumerate() {
             let base = i as f32 / n;
             let mut meta = src.meta.clone();
-            match (&self.key, &self.profile) {
-                (Some(key), Some(prof)) => {
+            match &self.key {
+                Some(key) => {
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0);
                     let nr_file = format!("nr_{:04}_{stamp}.dry.f32", meta.id);
                     let nr_clean_file = format!("nr_{:04}_{stamp}.wet.f32", meta.id);
-                    // AI denoise already ran on the raw take (clean file); the noise
-                    // print now removes what is left, from both signals.
-                    let (thr, thr_w) = (prof.thresholds(false, self.sens), prof.thresholds(true, self.sens));
-                    {
-                        let mut w = F32Writer::create(&self.audio_dir.join(&nr_file))?;
-                        noiseprint::reduce(src.raw(), &thr, self.nr_db, &mut w, &mut |f| {
-                            progress("Retrait du bruit de fond (empreinte)", base + f / n * 0.5)
-                        })?;
-                        w.finish()?;
-                    }
-                    {
-                        let mut w = F32Writer::create(&self.audio_dir.join(&nr_clean_file))?;
-                        noiseprint::reduce(src.clean(), &thr_w, self.nr_db, &mut w, &mut |f| {
-                            progress("Retrait du bruit de fond (empreinte)", base + (0.5 + f * 0.5) / n)
-                        })?;
+                    // 1. Mouth clicks, found on the original and repaired at the
+                    //    same places on both signals.
+                    let clicks = if self.declick > 0.05 {
+                        progress("Clics de bouche", base);
+                        declick::detect_long(src.raw(), self.declick)
+                    } else {
+                        vec![]
+                    };
+                    // 2. Noise print (AI denoise already ran on the raw take: the
+                    //    print removes what is left, from both signals).
+                    let thr = self.profile.as_ref().map(|p| (p.thresholds(false, self.sens), p.thresholds(true, self.sens)));
+                    for (k, (input, file)) in [(src.raw(), &nr_file), (src.clean(), &nr_clean_file)].into_iter().enumerate() {
+                        let fixed;
+                        let x: &[f32] = if clicks.is_empty() {
+                            input
+                        } else {
+                            let mut v = input.to_vec();
+                            declick::repair(&mut v, &clicks);
+                            fixed = v;
+                            &fixed
+                        };
+                        let mut w = F32Writer::create(&self.audio_dir.join(file))?;
+                        match &thr {
+                            Some(t) => {
+                                let th = if k == 0 { &t.0 } else { &t.1 };
+                                noiseprint::reduce(x, th, self.nr_db, &mut w, &mut |f| {
+                                    progress("Retrait du bruit de fond (empreinte)", base + (0.1 + 0.45 * (k as f32 + f)) / n)
+                                })?;
+                            }
+                            None => {
+                                for c in x.chunks(1 << 16) {
+                                    w.write(c)?;
+                                }
+                            }
+                        }
                         w.finish()?;
                     }
                     meta.nr_file = Some(nr_file);
                     meta.nr_clean_file = Some(nr_clean_file);
                     meta.nr_key = Some(key.clone());
+                    meta.clicks = clicks.iter().map(|c| c.0 as u32).collect();
                 }
-                _ => {
+                None => {
                     meta.nr_file = None;
                     meta.nr_clean_file = None;
                     meta.nr_key = None;
+                    meta.clicks.clear();
                 }
             }
             out.push(Source::open(&self.audio_dir, meta)?);

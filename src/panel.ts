@@ -24,6 +24,7 @@ export const SECTIONS: { title: string; icon: string; sliders: Slider[] }[] = [
     icon: "🧹",
     sliders: [
       { key: "denoise", label: "Réduction de bruit (IA)", min: 0, max: 1, step: 0.01, fmt: (v) => `${Math.round(v * 100)} %`, help: "Supprime ventilateur, clim, souffle, bruit de rue. 100 % = maximum." },
+      { key: "declick", label: "Clics de bouche", min: 0, max: 10, step: 1, fmt: (v) => (v === 0 ? "off" : `${v} / 10`), help: "Répare les petits « tc » de salive et de langue, sans toucher aux « t », « k », « p ». Plus haut = en trouve plus (les clics réparés sont marqués en rose).", heavy: true },
       { key: "breath_db", label: "Respirations & bruits entre phrases", min: 0, max: 24, step: 0.5, fmt: (v) => (v === 0 ? "off" : `-${v.toFixed(1)} dB`), help: "Baisse les respirations et le bruit de la pièce entre les phrases, sans les couper net." },
       { key: "gate_rel_db", label: "Seuil respirations", min: -50, max: -15, step: 0.5, fmt: (v) => `${v.toFixed(1)} dB`, help: "Plus haut = baisse aussi les sons faibles. Relatif au niveau de ta voix.", advanced: true },
       { key: "hpf_hz", label: "Coupe-bas", min: 40, max: 200, step: 1, fmt: (v) => `${Math.round(v)} Hz`, help: "Retire les grondements, les chocs sur le bureau et les « pops »." },

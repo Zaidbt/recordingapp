@@ -30,6 +30,8 @@ export class Waveform {
   silences: number[] | null = null;
   /** Ranges with lowered volume: [start, end, gain] (0 = muted). */
   gains: [number, number, number][] = [];
+  /** Repaired mouth clicks (timeline positions). */
+  clicks: number[] = [];
   live: { peaks: number[]; seconds: number } | null = null;
   onChange: () => void = () => {};
 
@@ -332,6 +334,17 @@ export class Waveform {
         g.textAlign = "center";
         g.fillText(gn === 0 ? "🔇" : "🔉", (x0 + x1) / 2, H - 12 * dpr);
         g.textAlign = "left";
+      }
+    }
+    // Repaired mouth clicks: small pink ticks at the top of the waveform.
+    if (this.clicks.length) {
+      g.fillStyle = "rgba(255,120,170,0.9)";
+      let last = -10;
+      for (const c of this.clicks) {
+        const x = Math.round(sx(c));
+        if (x < 0 || x > W || x - last < 3 * dpr) continue;
+        last = x;
+        g.fillRect(x - dpr, ruler + 2 * dpr, 2 * dpr, 7 * dpr);
       }
     }
     if (this.len === 0) {

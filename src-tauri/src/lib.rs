@@ -236,7 +236,7 @@ fn load_project(app: &App, p: Project) -> R<ProjectView> {
     *app.project.write() = Some(p);
     if needs_nr {
         // Noise-print files missing or made by an older version: rebuild them.
-        let _ = start_nr_job(app, "Bruit de fond mis à jour ✔");
+        let _ = start_nr_job(app, "Nettoyage mis à jour ✔");
     } else if needs_gains {
         app.schedule_gains(0);
     }
@@ -275,6 +275,7 @@ struct ProjectView {
     /// Ranges with a changed volume: [start, end, gain] (0 = muted).
     gain_regions: Vec<(usize, usize, f32)>,
     music: Option<MusicView>,
+    clicks: Vec<usize>,
 }
 
 #[derive(Serialize)]
@@ -312,6 +313,7 @@ fn project_view(app: &App) -> R<ProjectView> {
         can_redo: p.can_redo(),
         revision: app.revision.load(Ordering::Relaxed),
         gain_regions: p.timeline.gain_regions(),
+        clicks: p.click_marks(),
         music: p.music.as_ref().map(|m| MusicView {
             name: m.settings.name.clone(),
             seconds: m.settings.frames as f32 / SR as f32,
@@ -576,10 +578,12 @@ fn set_params(app: State<App>, params: Params, manual: bool) -> R<()> {
     {
         let mut g = app.project.write();
         let p = g.as_mut().ok_or("aucun projet")?;
-        nr_changed = p.params.nr_db != params.nr_db || p.params.nr_sens != params.nr_sens;
-        if nr_changed && manual {
+        let dc_changed = p.params.declick != params.declick;
+        let print_changed = p.params.nr_db != params.nr_db || p.params.nr_sens != params.nr_sens;
+        if print_changed && manual {
             p.nr_locked = true;
         }
+        nr_changed = print_changed || dc_changed;
         p.params = params;
         if manual {
             p.auto_enabled = false;
@@ -606,10 +610,11 @@ fn start_nr_job(app: &App, done: &'static str) -> R<()> {
     }
     let (proj, live) = (app.project.clone(), app.live.clone());
     let sched = GainsScheduler::from(app);
-    app.run_job("Retrait du bruit de fond", move |prog| {
+    app.run_job("Nettoyage (clics, bruit de fond)", move |prog| {
         sync_nr(&proj, &live, prog)?;
         sched.schedule(0);
-        Ok(done.into())
+        let clicks = proj.read().as_ref().map(|p| p.click_marks().len()).unwrap_or(0);
+        Ok(if clicks > 0 { format!("{done} · {clicks} clics de bouche réparés") } else { done.into() })
     })
 }
 
@@ -764,6 +769,7 @@ fn noise_preview(app: State<App>, mode: String, at: usize, nr_db: f32, sens: f32
         nr_clean_file: Some(fw),
         nr_key: None,
         baked: false,
+        clicks: vec![],
     };
     let src = Arc::new(vox_engine::source::Source::open(&dir, meta).map_err(err)?);
     let mut sources = std::collections::HashMap::new();

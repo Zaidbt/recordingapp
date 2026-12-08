@@ -25,6 +25,8 @@ pub struct Params {
     /// Noise-print sensitivity: how far above the noise level a sound must be
     /// to be kept (dB). Higher = removes more, but may eat soft voice.
     pub nr_sens: f32,
+    /// Mouth-click removal sensitivity (0 = off, 1..10).
+    pub declick: f32,
     /// How much breaths / room tone between phrases are lowered (dB, 0 = off).
     pub breath_db: f32,
     /// Expander threshold relative to the voice level (dB, negative).
@@ -57,6 +59,7 @@ impl Default for Params {
             denoise: 0.85,
             nr_db: 0.0,
             nr_sens: 6.0,
+            declick: 5.0,
             breath_db: 8.0,
             gate_rel_db: -30.0,
             eq_low: 0.0,

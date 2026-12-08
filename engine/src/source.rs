@@ -31,6 +31,9 @@ pub struct SourceMeta {
     /// Already processed audio (a voice effect): the noise print is not applied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub baked: bool,
+    /// Mouth clicks repaired in the cleaned files (start samples in the source).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clicks: Vec<u32>,
 }
 
 pub struct Source {

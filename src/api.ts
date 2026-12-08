@@ -35,6 +35,7 @@ export interface Params {
   denoise: number;
   nr_db: number;
   nr_sens: number;
+  declick: number;
   breath_db: number;
   gate_rel_db: number;
   eq_low: number;
@@ -85,6 +86,8 @@ export interface ProjectView {
   noise: NoiseInfo | null;
   gain_regions: [number, number, number][];
   music: MusicView | null;
+  /** Repaired mouth clicks (timeline positions). */
+  clicks: number[];
 }
 
 export interface MusicView {

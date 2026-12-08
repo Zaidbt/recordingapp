@@ -190,6 +190,7 @@ pub fn auto_params(rep: &Report, current: &Params) -> Params {
         ceiling_db: current.ceiling_db,
         nr_db: current.nr_db,
         nr_sens: current.nr_sens,
+        declick: current.declick,
         ..Params::default()
     };
     // High-pass just below the voice's fundamental.

@@ -22,6 +22,7 @@ const params: Params = {
   denoise: 0.82,
   nr_db: 14,
   nr_sens: 6,
+  declick: 5,
   breath_db: 8,
   gate_rel_db: -32,
   eq_low: -1,
@@ -70,6 +71,7 @@ function project(): ProjectView {
     noise,
     gain_regions: gains,
     music,
+    clicks: params.declick > 0 ? Array.from({ length: 40 }, (_, i) => Math.round((i * 17.3 + 3) * SR) % len) : [],
   };
 }
 

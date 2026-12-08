@@ -166,8 +166,9 @@ fn noise_print_removes_room_noise_and_keeps_voice() {
     assert!(p.nr_plan().is_empty());
     assert!(p.timeline.sources.values().next().unwrap().meta.nr_file.is_some());
 
-    // Turning it off goes back to the original and removes the files.
+    // Turning it off (and the de-click) goes back to the original and removes the files.
     p.params.nr_db = 0.0;
+    p.params.declick = 0.0;
     let built = p.nr_plan().run(&mut |_, _| {}).unwrap();
     p.replace_sources(built);
     p.save().unwrap();
@@ -381,4 +382,37 @@ fn background_music_is_mixed_in_stereo_and_ducks_under_the_voice() {
     p.set_music(None).unwrap();
     let left = std::fs::read_dir(p.audio_dir()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("music_")).count();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn mouth_clicks_are_repaired_in_the_cleaned_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::create(dir.path(), "clicks").unwrap();
+    let mut x = fake_voice(8.0, 48_000);
+    // Three clicks: in a pause, inside a syllable, in another pause.
+    let at = [48_000 * 3, 48_000 * 5 + 7_000, 48_000 * 7 + 12_000];
+    for &t in &at {
+        for i in 0..40 {
+            x[t + i] += 0.25 * (-(i as f32) / 8.0).exp() * (2.0 * PI * 4000.0 * i as f32 / 48_000.0).sin();
+        }
+    }
+    let take = dir.path().join("take.f32");
+    let mut w = F32Writer::create(&take).unwrap();
+    w.write(&x).unwrap();
+    w.finish().unwrap();
+    let id = p.reserve_id();
+    let src = prepare_source(&p.audio_dir(), id, "take", &take, 48_000, &mut |_, _| {}).unwrap();
+    p.add_source(src, 0, false);
+    assert!(p.params.declick > 0.0, "on by default");
+    let built = p.nr_plan().run(&mut |_, _| {}).unwrap();
+    p.replace_sources(built);
+    let s = p.timeline.sources.values().next().unwrap().clone();
+    let marks = p.click_marks();
+    for &t in &at {
+        assert!(marks.iter().any(|&m| m.abs_diff(t) < 100), "click at {t} not found: {marks:?}");
+        // The click is gone from the signal the chain reads.
+        let peak = |y: &[f32]| y[t..t + 40].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak(s.dry()) < 0.5 * peak(s.raw()), "click at {t} still there");
+    }
+    assert!(marks.len() <= 6, "few false alarms on the fake voice: {}", marks.len());
 }
