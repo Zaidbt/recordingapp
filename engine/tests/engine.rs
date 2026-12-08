@@ -8,6 +8,10 @@ use vox_engine::{ExportOptions, Project};
 
 /// A crude "voice": harmonic tone bursts (syllables) separated by pauses, plus noise.
 fn fake_voice(seconds: f32, sr: u32) -> Vec<f32> {
+    fake_voice_noise(seconds, sr, 0.002)
+}
+
+fn fake_voice_noise(seconds: f32, sr: u32, noise_amp: f32) -> Vec<f32> {
     let n = (seconds * sr as f32) as usize;
     let mut seed = 12345u32;
     (0..n)
@@ -18,7 +22,7 @@ fn fake_voice(seconds: f32, sr: u32) -> Vec<f32> {
             let phrase = (t % 4.0) < 2.6; // 2.6 s of speech, 1.4 s pause
             let syll = ((t * 4.0 * PI).sin()).max(0.0);
             let tone: f32 = (1..8).map(|h| (2.0 * PI * 140.0 * h as f32 * t).sin() / h as f32).sum();
-            (if phrase { 0.08 * syll * tone } else { 0.0 }) + 0.002 * noise
+            (if phrase { 0.08 * syll * tone } else { 0.0 }) + noise_amp * noise
         })
         .collect()
 }
@@ -297,4 +301,43 @@ fn auto_keeps_the_users_noise_settings() {
     p.auto();
     assert_eq!((p.params.nr_db, p.params.nr_sens), (30.0, 12.0));
     assert!(p.noise_profile.as_ref().unwrap().manual, "the learned print is kept");
+}
+
+#[test]
+fn relearning_the_noise_cleans_a_new_take() {
+    let (dir, mut p) = project_with(8.0, 48_000);
+    let sr = 48_000usize;
+    p.auto();
+    assert!(p.learn_noise(Some((sr * 28 / 10, sr * 39 / 10))));
+    p.nr_locked = true;
+    let built = p.nr_plan().run(&mut |_, _| {}).unwrap();
+    p.replace_sources(built);
+    p.after_nr();
+    // Second take, in a noisier moment (4x the noise), added at the end.
+    let take = dir.path().join("take2.f32");
+    let mut w = F32Writer::create(&take).unwrap();
+    w.write(&fake_voice_noise(8.0, 48_000, 0.008)).unwrap();
+    w.finish().unwrap();
+    let id = p.reserve_id();
+    let src = prepare_source(&p.audio_dir(), id, "take2", &take, 48_000, &mut |_, _| {}).unwrap();
+    let at = p.len();
+    p.add_source(src, at, false);
+    p.auto();
+    let built = p.nr_plan().run(&mut |_, _| {}).unwrap();
+    p.replace_sources(built);
+    p.after_nr();
+    // The user learns the noise again, on a pause of the new take.
+    assert!(p.learn_noise(Some((at + sr * 28 / 10, at + sr * 39 / 10))));
+    let plan = p.nr_plan();
+    assert!(!plan.is_empty(), "a new print must rebuild the sources");
+    let built = plan.run(&mut |_, _| {}).unwrap();
+    p.replace_sources(built);
+    p.after_nr();
+    let s2 = p.timeline.sources.get(&id).unwrap().clone();
+    let (pa, pb) = (sr * 68 / 10, sr * 79 / 10);
+    let want = p.params.nr_db - 2.0;
+    for (name, b) in [("dry", s2.dry()), ("wet", s2.wet())] {
+        let drop = level_db(&s2.raw()[pa..pb]) - level_db(&b[pa..pb]);
+        assert!(drop > want, "{name}: noise of the new take only lowered by {drop:.1} dB");
+    }
 }

@@ -4,7 +4,7 @@ mod audio_in;
 mod audio_out;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -40,6 +40,9 @@ struct App {
     message: Arc<Mutex<Option<String>>>,
     revision: Arc<AtomicU64>,
     gains_gen: Arc<AtomicU64>,
+    /// A noise-print update was asked while another operation ran: it runs
+    /// right after it, in the same job.
+    nr_pending: Arc<AtomicBool>,
     /// Where the take being recorded goes, and how.
     rec_target: Mutex<Option<(usize, bool)>>,
 }
@@ -84,6 +87,8 @@ impl App {
             *j = Some(Job { label: label.into(), progress: 0.0 });
         }
         let (job, msg, rev) = (self.job.clone(), self.message.clone(), self.revision.clone());
+        let (pending, proj, live) = (self.nr_pending.clone(), self.project.clone(), self.live.clone());
+        let sched = GainsScheduler::from(self);
         std::thread::spawn(move || {
             let j2 = job.clone();
             let mut prog = move |l: &str, p: f32| {
@@ -92,7 +97,16 @@ impl App {
                     j.progress = p;
                 }
             };
-            let r = f(&mut prog);
+            let mut r = f(&mut prog);
+            // Noise settings changed while this ran: apply them now.
+            while pending.swap(false, Ordering::SeqCst) {
+                let done = sync_nr(&proj, &live, &mut prog);
+                sched.schedule(0);
+                r = match (r, done) {
+                    (Ok(_), Ok(())) => Ok("Bruit de fond retiré sur tout l'audio ✔".into()),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                };
+            }
             *job.lock() = None;
             *msg.lock() = Some(match r {
                 Ok(m) => m,
@@ -107,17 +121,33 @@ impl App {
 /// Bring the noise-print files of every source up to date (heavy part runs
 /// without the project lock). Re-measures the voice afterwards.
 fn sync_nr(proj: &Arc<RwLock<Option<Project>>>, live: &Live, prog: &mut dyn FnMut(&str, f32)) -> Result<(), String> {
-    let plan = {
-        let g = proj.read();
-        g.as_ref().ok_or("aucun projet")?.nr_plan()
+    let mut g = loop {
+        let plan = {
+            let g = proj.read();
+            g.as_ref().ok_or("aucun projet")?.nr_plan()
+        };
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let built = plan.run(prog).map_err(err)?;
+        let mut g = proj.write();
+        let p = g.as_mut().ok_or("projet fermé")?;
+        // The noise print or its settings changed meanwhile (the user learned
+        // the noise again): these files are stale, rebuild with the new ones.
+        if p.nr_key() != plan.key {
+            continue;
+        }
+        // Only sources still in the project and still out of date.
+        let built: Vec<_> = built
+            .into_iter()
+            .filter(|b| p.timeline.sources.get(&b.meta.id).is_some_and(|s| s.meta.nr_key != b.meta.nr_key))
+            .collect();
+        p.replace_sources(built);
+        if p.nr_plan().is_empty() {
+            break g;
+        }
     };
-    if plan.is_empty() {
-        return Ok(());
-    }
-    let built = plan.run(prog).map_err(err)?;
-    let mut g = proj.write();
     let p = g.as_mut().ok_or("projet fermé")?;
-    p.replace_sources(built);
     prog("Analyse de la voix", 0.98);
     p.after_nr();
     p.save().map_err(err)?;
@@ -550,6 +580,12 @@ fn set_params(app: State<App>, params: Params, manual: bool) -> R<()> {
 }
 
 fn start_nr_job(app: &App, done: &'static str) -> R<()> {
+    if app.job.lock().is_some() {
+        // Runs as soon as the current operation ends (never lost).
+        app.nr_pending.store(true, Ordering::SeqCst);
+        app.set_message("Le retrait du bruit sera appliqué juste après l'opération en cours.");
+        return Ok(());
+    }
     let (proj, live) = (app.project.clone(), app.live.clone());
     let sched = GainsScheduler::from(app);
     app.run_job("Retrait du bruit de fond", move |prog| {
@@ -1060,7 +1096,8 @@ pub fn run() {
                 job: Arc::new(Mutex::new(None)),
                 message: Arc::new(Mutex::new(None)),
                 revision: Arc::new(AtomicU64::new(1)),
-                gains_gen: Arc::new(AtomicU64::new(0)),
+                nr_pending: Arc::new(AtomicBool::new(false)),
+            gains_gen: Arc::new(AtomicU64::new(0)),
                 rec_target: Mutex::new(None),
             });
             Ok(())
