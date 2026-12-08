@@ -1,0 +1,763 @@
+import { call, pickAudioFile, pickFolder, pickSavePath, isTauri } from "./api";
+import type { Home, InputDevice, Params, Poll, ProjectView } from "./api";
+import { Waveform, fmtTime } from "./waveform";
+import { SECTIONS, TARGETS, drawEq, analysisRows } from "./panel";
+
+const SR = 48000;
+const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as T;
+const app = $("#app");
+
+function h(html: string): HTMLElement {
+  const t = document.createElement("template");
+  t.innerHTML = html.trim();
+  return t.content.firstElementChild as HTMLElement;
+}
+
+function esc(s: string) {
+  return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+}
+
+// ---------------------------------------------------------------- toasts
+
+function toast(msg: string, kind: "info" | "error" = "info", action?: { label: string; run: () => void }) {
+  if (!msg) return;
+  const box = $("#toasts") ?? document.body.appendChild(h(`<div id="toasts"></div>`));
+  const t = h(`<div class="toast ${kind}"><span>${esc(msg)}</span></div>`);
+  if (action) {
+    const b = h(`<button class="link">${esc(action.label)}</button>`);
+    b.onclick = action.run;
+    t.appendChild(b);
+  }
+  box.appendChild(t);
+  setTimeout(() => t.classList.add("out"), kind === "error" ? 7000 : 4200);
+  setTimeout(() => t.remove(), kind === "error" ? 7600 : 4800);
+}
+
+async function safe<T>(p: Promise<T>): Promise<T | undefined> {
+  try {
+    return await p;
+  } catch (e) {
+    toast(String(e), "error");
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------- home screen
+
+async function showHome() {
+  stopPolling();
+  const home = await call<Home>("home");
+  const fmtDur = (s: number) => (s < 60 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${String(Math.round(s % 60)).padStart(2, "0")}`);
+  const fmtDate = (t: number) => new Date(t * 1000).toLocaleString("fr-FR", { dateStyle: "medium", timeStyle: "short" });
+  app.innerHTML = "";
+  const el = h(`
+    <div class="home">
+      <div class="home-card">
+        <div class="brand big"><span class="logo"></span>Vox <b>Studio</b></div>
+        <p class="tagline">Enregistre, nettoie et masterise tes voix off. Automatiquement.</p>
+        <form class="new-project">
+          <input name="name" placeholder="Nom du nouveau projet (ex : Documentaire les abysses)" autocomplete="off" />
+          <button class="btn primary" type="submit">Créer</button>
+        </form>
+        <div class="recent-title">
+          <span>Projets récents</span>
+          ${isTauri ? `<button class="btn ghost small" id="open-folder">Ouvrir un dossier…</button>` : ""}
+        </div>
+        <div class="recent">
+          ${
+            home.projects.length
+              ? home.projects
+                  .map(
+                    (p) => `<button class="recent-item" data-path="${esc(p.path)}">
+                <span class="rname">${esc(p.name)}</span>
+                <span class="rmeta">${fmtDur(p.seconds)} · ${fmtDate(p.modified)}</span></button>`,
+                  )
+                  .join("")
+              : `<div class="empty">Aucun projet pour l'instant.</div>`
+          }
+        </div>
+        <div class="home-foot">Projets enregistrés dans <code>${esc(home.projects_dir)}</code></div>
+      </div>
+    </div>`);
+  app.appendChild(el);
+  const form = $("form", el) as HTMLFormElement;
+  const input = $<HTMLInputElement>("input", form);
+  input.focus();
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const name = input.value.trim() || `Voix off du ${new Date().toLocaleDateString("fr-FR")}`;
+    const p = await safe(call<ProjectView>("create_project", { name }));
+    if (p) showEditor(p);
+  };
+  el.querySelectorAll<HTMLElement>(".recent-item").forEach((b) => {
+    b.onclick = async () => {
+      const p = await safe(call<ProjectView>("open_project", { path: b.dataset.path }));
+      if (p) showEditor(p);
+    };
+  });
+  const of = el.querySelector<HTMLElement>("#open-folder");
+  if (of)
+    of.onclick = async () => {
+      const dir = await pickFolder();
+      if (!dir) return;
+      const p = await safe(call<ProjectView>("open_project", { path: dir }));
+      if (p) showEditor(p);
+    };
+}
+
+// ---------------------------------------------------------------- editor state
+
+let project: ProjectView;
+let wave: Waveform;
+let lastRevision = 0;
+let pollTimer = 0;
+let polling = false;
+let playing = false;
+let recording = false;
+let livePeaks: number[] = [];
+let bypass = false;
+let advanced = localStorage.getItem("advanced") === "1";
+let recMode: "append" | "cursor" | "replace" = (localStorage.getItem("recMode") as any) || "append";
+let busy = false;
+let silenceCfg = { maxS: 0.8, keepS: 0.45, thresholdDb: -32 };
+
+function stopPolling() {
+  clearInterval(pollTimer);
+  pollTimer = 0;
+}
+
+function showEditor(p: ProjectView) {
+  project = p;
+  lastRevision = p.revision;
+  app.innerHTML = "";
+  const el = h(`
+  <div class="editor">
+    <header class="topbar">
+      <button class="brand" id="home" title="Accueil / projets"><span class="logo"></span>Vox <b>Studio</b></button>
+      <div class="pname" id="pname"></div>
+      <div class="spacer"></div>
+      <button class="btn ghost" id="import" title="Importer un fichier audio (wav, mp3, m4a…)">⤓ Importer</button>
+      <button class="btn primary" id="export" title="Exporter (Ctrl+E)">⇪ Exporter</button>
+    </header>
+
+    <section class="transport">
+      <div class="rec-group">
+        <button class="rec-btn" id="rec" title="Enregistrer (R)"><span class="dot"></span><span class="rec-label">REC</span></button>
+        <div class="rec-opts">
+          <label class="mini">Où enregistrer</label>
+          <select id="rec-mode">
+            <option value="append">À la fin du projet</option>
+            <option value="cursor">Insérer au curseur</option>
+            <option value="replace">Remplacer depuis le curseur</option>
+          </select>
+        </div>
+      </div>
+      <div class="play-group">
+        <button class="tbtn" id="to-start" title="Début (Origine)">⏮</button>
+        <button class="tbtn big" id="play" title="Lecture / pause (Espace)">▶</button>
+        <button class="tbtn" id="stop" title="Stop">■</button>
+        <div class="clock"><span id="t-now">0:00.0</span><span class="sep">/</span><span id="t-len">0:00.0</span></div>
+      </div>
+      <div class="ab" title="Comparer avant / après (A)">
+        <button id="ab-orig">Original</button><button id="ab-proc" class="on">Traité ✨</button>
+      </div>
+      <div class="spacer"></div>
+      <div class="input-group">
+        <div class="input-row">
+          <select id="dev" title="Carte son / micro"></select>
+          <select id="chan" title="Entrée de la carte son où est branché le micro"></select>
+        </div>
+        <div class="meters" id="meters"></div>
+      </div>
+    </section>
+
+    <section class="wave-area">
+      <canvas class="overview" id="overview"></canvas>
+      <div class="main-wrap">
+        <canvas class="main" id="main"></canvas>
+        <div class="rec-overlay" id="rec-overlay"><span class="rec-dot"></span><span id="rec-time">0:00</span><span class="rec-hint">Enregistrement… R ou Espace pour arrêter</span></div>
+      </div>
+      <div class="edit-bar">
+        <button class="btn small" id="cut" title="Supprimer la sélection (Suppr)">✂ Couper</button>
+        <button class="btn small" id="crop" title="Garder seulement la sélection">⌗ Garder</button>
+        <button class="btn small" id="undo" title="Annuler (Ctrl+Z)">↶ Annuler</button>
+        <button class="btn small" id="redo" title="Rétablir (Ctrl+Y)">↷ Rétablir</button>
+        <span class="divider"></span>
+        <button class="btn small accent" id="silences" title="Raccourcir automatiquement les pauses trop longues">⏱ Raccourcir les pauses</button>
+        <span class="sil-opts">
+          &gt; <input type="number" id="sil-max" min="0.3" max="5" step="0.1" title="Les pauses plus longues que ça…" /> s → <input type="number" id="sil-keep" min="0.1" max="2" step="0.05" title="…sont raccourcies à cette durée" /> s
+        </span>
+        <div class="spacer"></div>
+        <span class="sel-info" id="sel-info"></span>
+        <button class="btn small ghost" id="zoom-out" title="Dézoomer (-)">−</button>
+        <button class="btn small ghost" id="zoom-in" title="Zoomer (+)">+</button>
+        <button class="btn small ghost" id="zoom-all" title="Tout afficher (0)">Tout</button>
+      </div>
+    </section>
+
+    <aside class="panel" id="panel"></aside>
+
+    <footer class="statusbar">
+      <div class="job" id="job"><div class="job-bar"><div id="job-fill"></div></div><span id="job-label"></span></div>
+      <div class="keys">Espace lecture · R enregistrer · glisser = sélection · Suppr couper · Ctrl+Z annuler · molette = zoom · Maj+molette = défiler · A avant/après</div>
+    </footer>
+  </div>`);
+  app.appendChild(el);
+
+  wave = new Waveform($<HTMLCanvasElement>("#main"), $<HTMLCanvasElement>("#overview"));
+  wave.onChange = updateSelectionInfo;
+  wave.setLength(p.len, p.edit_points);
+  wave.showAll();
+
+  $("#home").onclick = async () => {
+    if (recording) return toast("Arrête l'enregistrement d'abord.", "error");
+    await call("close_project");
+    showHome();
+  };
+  $("#import").onclick = importAudio;
+  $("#export").onclick = openExport;
+  $("#rec").onclick = toggleRecord;
+  $("#play").onclick = togglePlay;
+  $("#stop").onclick = () => stopPlay(true);
+  $("#to-start").onclick = () => {
+    wave.cursor = 0;
+    wave.sel = null;
+    wave.setView(0, wave.span());
+    if (playing) startPlay();
+  };
+  $("#ab-orig").onclick = () => setBypass(true);
+  $("#ab-proc").onclick = () => setBypass(false);
+  const rm = $<HTMLSelectElement>("#rec-mode");
+  rm.value = recMode;
+  rm.onchange = () => {
+    recMode = rm.value as any;
+    localStorage.setItem("recMode", recMode);
+  };
+  $("#cut").onclick = cutSelection;
+  $("#crop").onclick = cropSelection;
+  $("#undo").onclick = () => doEdit("undo");
+  $("#redo").onclick = () => doEdit("redo");
+  $("#zoom-in").onclick = () => wave.zoom(0.5);
+  $("#zoom-out").onclick = () => wave.zoom(2);
+  $("#zoom-all").onclick = () => wave.showAll();
+  const sm = $<HTMLInputElement>("#sil-max");
+  const sk = $<HTMLInputElement>("#sil-keep");
+  sm.value = String(silenceCfg.maxS);
+  sk.value = String(silenceCfg.keepS);
+  sm.onchange = () => (silenceCfg.maxS = Math.max(0.3, Number(sm.value) || 0.8));
+  sk.onchange = () => (silenceCfg.keepS = Math.max(0.1, Number(sk.value) || 0.45));
+  const silBtn = $("#silences");
+  silBtn.onmouseenter = previewSilences;
+  silBtn.onmouseleave = () => {
+    wave.silences = null;
+    wave.invalidate();
+  };
+  silBtn.onclick = shortenSilences;
+
+  renderPanel();
+  updateProjectInfo();
+  setupInputs();
+  pollTimer = window.setInterval(pollOnce, 40);
+}
+
+function updateProjectInfo() {
+  $("#pname").textContent = project.name;
+  $("#t-len").textContent = fmtTime(project.len);
+  $<HTMLButtonElement>("#undo").disabled = !project.can_undo;
+  $<HTMLButtonElement>("#redo").disabled = !project.can_redo;
+  updateSelectionInfo();
+}
+
+function updateSelectionInfo() {
+  const s = wave.sel;
+  $("#sel-info").textContent = s ? `Sélection ${fmtTime(s.a)} → ${fmtTime(s.b)} (${((s.b - s.a) / SR).toFixed(2)} s)` : `Curseur ${fmtTime(wave.cursor)}`;
+  $<HTMLButtonElement>("#cut").disabled = !s;
+  $<HTMLButtonElement>("#crop").disabled = !s;
+  if (!playing) $("#t-now").textContent = fmtTime(wave.cursor);
+}
+
+async function refreshProject() {
+  const p = await call<ProjectView>("get_project");
+  const lenChanged = p.len !== project.len || p.edit_points.join() !== project.edit_points.join();
+  const paramsChanged = JSON.stringify(p.params) !== JSON.stringify(project.params);
+  project = p;
+  if (lenChanged) wave.setLength(p.len, p.edit_points);
+  updateProjectInfo();
+  if (paramsChanged) renderPanel();
+  else updatePanelInfo();
+}
+
+// ---------------------------------------------------------------- polling
+
+async function pollOnce() {
+  if (polling) return;
+  polling = true;
+  try {
+    const st = await call<Poll>("poll", { liveFrom: livePeaks.length / 2 });
+    // Meters
+    drawMeters(st.levels, st.clipped);
+    if (st.input_error) toast("Entrée audio : " + st.input_error, "error");
+    // Recording
+    if (st.recording !== recording) {
+      recording = st.recording;
+      document.body.classList.toggle("recording", recording);
+      if (!recording) {
+        wave.live = null;
+        wave.invalidate();
+      }
+    }
+    if (recording) {
+      livePeaks.push(...st.live_peaks);
+      wave.live = { peaks: livePeaks, seconds: st.rec_seconds };
+      wave.invalidate();
+      $("#rec-time").textContent = fmtTime(st.rec_seconds * SR, 0);
+    }
+    // Playback
+    if (playing && !st.playing) {
+      playing = false;
+      wave.playPos = null;
+      $("#play").textContent = "▶";
+      wave.invalidate();
+    }
+    if (st.playing) {
+      wave.playPos = st.play_pos;
+      wave.follow(st.play_pos);
+      wave.invalidate();
+      $("#t-now").textContent = fmtTime(st.play_pos);
+    }
+    // Background jobs
+    const job = st.job;
+    busy = !!job;
+    document.body.classList.toggle("busy", busy);
+    $("#job").classList.toggle("on", busy);
+    if (job) {
+      $("#job-label").textContent = `${job.label}… ${Math.round(job.progress * 100)} %`;
+      $<HTMLElement>("#job-fill").style.width = `${job.progress * 100}%`;
+    }
+    if (st.message) {
+      const m = st.message;
+      if (m.startsWith("Exporté : ")) {
+        const path = m.slice("Exporté : ".length);
+        toast(m, "info", { label: "Ouvrir le dossier", run: () => call("reveal", { path }) });
+      } else toast(m, m.startsWith("Erreur") ? "error" : "info");
+    }
+    if (st.revision !== lastRevision) {
+      lastRevision = st.revision;
+      await refreshProject();
+    }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    polling = false;
+  }
+}
+
+// ---------------------------------------------------------------- input / meters
+
+let inputs: InputDevice[] = [];
+
+async function setupInputs() {
+  inputs = await call<InputDevice[]>("list_inputs");
+  const dev = $<HTMLSelectElement>("#dev");
+  const chan = $<HTMLSelectElement>("#chan");
+  if (!inputs.length) {
+    dev.innerHTML = `<option>Aucune entrée audio</option>`;
+    return;
+  }
+  // Prefer the last used device, then an external interface, then the default.
+  const saved = localStorage.getItem("inputDevice");
+  const ext = inputs.find((d) => /arturia|minifuse|focusrite|scarlett|audient|motu|steinberg|presonus|universal audio|volt|ssl|behringer|interface/i.test(d.name));
+  const pick = inputs.find((d) => d.name === saved) ?? ext ?? inputs.find((d) => d.is_default) ?? inputs[0];
+  dev.innerHTML = inputs.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}</option>`).join("");
+  dev.value = pick.name;
+  const fillChannels = (d: InputDevice) => {
+    const savedCh = localStorage.getItem("inputChannel:" + d.name);
+    const opts = [];
+    for (let i = 0; i < d.channels; i++) opts.push(`<option value="${i}">Entrée ${i + 1}</option>`);
+    if (d.channels > 1) opts.push(`<option value="-1">Mélange de toutes</option>`);
+    chan.innerHTML = opts.join("");
+    chan.value = savedCh ?? "0";
+  };
+  const apply = async () => {
+    const d = inputs.find((x) => x.name === dev.value)!;
+    localStorage.setItem("inputDevice", d.name);
+    localStorage.setItem("inputChannel:" + d.name, chan.value);
+    const r = await safe(call("select_input", { name: d.name, channel: Number(chan.value) }));
+    if (r === undefined) $("#meters").innerHTML = "";
+  };
+  dev.onchange = () => {
+    fillChannels(inputs.find((x) => x.name === dev.value)!);
+    apply();
+  };
+  chan.onchange = apply;
+  fillChannels(pick);
+  apply();
+}
+
+function drawMeters(levels: number[], clipped: boolean) {
+  const box = $("#meters");
+  if (!box) return;
+  if (box.children.length !== levels.length) {
+    box.innerHTML = levels.map((_, i) => `<div class="meter"><span class="mlabel">${i + 1}</span><div class="mtrack"><div class="mfill"></div><div class="mpeak"></div></div></div>`).join("");
+  }
+  const sel = Number(($<HTMLSelectElement>("#chan") || { value: "0" }).value);
+  levels.forEach((db, i) => {
+    const m = box.children[i] as HTMLElement;
+    const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+    const fill = m.querySelector<HTMLElement>(".mfill")!;
+    const prev = Number(fill.dataset.v ?? 0);
+    const v = pct > prev ? pct : prev * 0.9 + pct * 0.1; // fast attack, slow fall
+    fill.dataset.v = String(v);
+    fill.style.width = `${v}%`;
+    const pk = m.querySelector<HTMLElement>(".mpeak")!;
+    const pv = Math.max(Number(pk.dataset.v ?? 0) - 0.4, pct);
+    pk.dataset.v = String(pv);
+    pk.style.left = `${pv}%`;
+    m.classList.toggle("active", sel === -1 || sel === i);
+    m.classList.toggle("hot", db > -6);
+  });
+  box.classList.toggle("clipped", clipped);
+  if (clipped) toastOnce("Saturation ! Baisse le gain de ta carte son (bouton GAIN de l'entrée).");
+}
+
+let lastToastOnce = 0;
+function toastOnce(msg: string) {
+  if (Date.now() - lastToastOnce > 6000) {
+    lastToastOnce = Date.now();
+    toast(msg, "error");
+  }
+}
+
+// ---------------------------------------------------------------- record / play
+
+async function toggleRecord() {
+  if (busy && !recording) return toast("Patiente : une opération est en cours.", "error");
+  if (recording) {
+    await safe(call("record_stop"));
+    return;
+  }
+  stopPlay(false);
+  let at = project.len;
+  let replace = false;
+  if (recMode === "cursor") at = wave.cursor;
+  if (recMode === "replace") {
+    at = wave.cursor;
+    replace = true;
+  }
+  livePeaks = [];
+  const ok = await safe(call("record_start", { at, replaceAfter: replace }));
+  if (ok !== undefined) {
+    recording = true;
+    document.body.classList.add("recording");
+    wave.live = { peaks: livePeaks, seconds: 0 };
+    wave.invalidate();
+  }
+}
+
+async function startPlay() {
+  const s = wave.sel;
+  const from = s ? s.a : wave.cursor >= project.len ? 0 : wave.cursor;
+  const to = s ? s.b : null;
+  const ok = await safe(call("play", { from, to }));
+  if (ok !== undefined) {
+    playing = true;
+    wave.playPos = from;
+    $("#play").textContent = "❚❚";
+  }
+}
+
+async function stopPlay(rewind: boolean) {
+  if (!playing) return;
+  const pos = await call<number>("stop");
+  playing = false;
+  $("#play").textContent = "▶";
+  if (!rewind && !wave.sel) wave.cursor = Math.min(pos, project.len);
+  wave.playPos = null;
+  wave.invalidate();
+  updateSelectionInfo();
+}
+
+function togglePlay() {
+  if (recording) return toggleRecord();
+  if (playing) stopPlay(false);
+  else startPlay();
+}
+
+function setBypass(b: boolean) {
+  bypass = b;
+  $("#ab-orig").classList.toggle("on", b);
+  $("#ab-proc").classList.toggle("on", !b);
+  call("set_bypass", { bypass: b });
+}
+
+// ---------------------------------------------------------------- editing
+
+async function doEdit(cmd: string, args: Record<string, unknown> = {}) {
+  if (busy || recording) return;
+  if (playing) await stopPlay(false);
+  const msg = await safe(call<string>(cmd, args));
+  if (msg) toast(msg);
+  await refreshProject();
+}
+
+async function cutSelection() {
+  const s = wave.sel;
+  if (!s || s.b - s.a < 10) return;
+  wave.sel = null;
+  wave.cursor = s.a;
+  await doEdit("delete_range", { start: Math.round(s.a), end: Math.round(s.b) });
+}
+
+async function cropSelection() {
+  const s = wave.sel;
+  if (!s) return;
+  wave.sel = null;
+  wave.cursor = 0;
+  await doEdit("crop", { start: Math.round(s.a), end: Math.round(s.b) });
+  wave.showAll();
+}
+
+async function previewSilences() {
+  if (project.len === 0) return;
+  const s = await safe(call<number[]>("preview_silences", { maxS: silenceCfg.maxS, thresholdDb: silenceCfg.thresholdDb }));
+  if (s) {
+    wave.silences = s;
+    wave.invalidate();
+    const n = s.length / 2;
+    let total = 0;
+    for (let i = 0; i < s.length; i += 2) total += Math.max(0, s[i + 1] - s[i] - silenceCfg.keepS * SR);
+    $("#silences").title = n ? `${n} pauses trop longues (en rouge) · ${(total / SR).toFixed(1)} s à gagner` : "Aucune pause trop longue";
+  }
+}
+
+async function shortenSilences() {
+  wave.silences = null;
+  await doEdit("shorten_silences", { maxS: silenceCfg.maxS, keepS: silenceCfg.keepS, thresholdDb: silenceCfg.thresholdDb });
+}
+
+// ---------------------------------------------------------------- processing panel
+
+let paramTimer = 0;
+
+function renderPanel() {
+  const panel = $("#panel");
+  const p = project.params;
+  const target = TARGETS.find((t) => t.v === p.target_lufs) ? p.target_lufs : TARGETS[0].v;
+  panel.innerHTML = "";
+  const el = h(`<div class="panel-inner">
+    <div class="auto-card ${project.auto_enabled ? "is-auto" : ""}">
+      <div class="auto-head">
+        <div>
+          <div class="auto-title">Traitement ${project.auto_enabled ? "automatique" : "manuel"}</div>
+          <div class="auto-sub">${project.auto_enabled ? "Réglé selon ta voix et ta pièce. Touche un réglage pour passer en manuel." : "Tes réglages. Clique sur Auto pour revenir aux réglages calculés."}</div>
+        </div>
+        <button class="btn auto" id="auto">✨ Auto</button>
+      </div>
+      <label class="target">Volume final
+        <select id="target">${TARGETS.map((t) => `<option value="${t.v}">${t.label}</option>`).join("")}</select>
+      </label>
+    </div>
+    <div class="analysis" id="analysis"></div>
+    <div class="eq-wrap"><canvas id="eq"></canvas></div>
+    <div id="sections"></div>
+    <label class="adv-toggle"><input type="checkbox" id="adv" ${advanced ? "checked" : ""}/> Réglages avancés</label>
+  </div>`);
+  panel.appendChild(el);
+  $<HTMLSelectElement>("#target", el).value = String(target);
+  $<HTMLSelectElement>("#target", el).onchange = (e) => {
+    project.params.target_lufs = Number((e.target as HTMLSelectElement).value);
+    sendParams(false);
+  };
+  $("#auto", el).onclick = async () => {
+    if (project.len === 0) return toast("Enregistre ou importe d'abord un peu de voix.", "error");
+    await safe(call("run_auto"));
+  };
+  $<HTMLInputElement>("#adv", el).onchange = (e) => {
+    advanced = (e.target as HTMLInputElement).checked;
+    localStorage.setItem("advanced", advanced ? "1" : "0");
+    renderPanel();
+  };
+  const secs = $("#sections", el);
+  for (const sec of SECTIONS) {
+    const s = h(`<div class="section"><div class="sec-title">${sec.icon} ${sec.title}</div></div>`);
+    for (const sl of sec.sliders) {
+      if (sl.advanced && !advanced) continue;
+      const v = p[sl.key];
+      const row = h(`<div class="slider" title="${esc(sl.help)}">
+        <div class="slabel"><span>${sl.label}</span><span class="sval">${sl.fmt(v)}</span></div>
+        <input type="range" min="${sl.min}" max="${sl.max}" step="${sl.step}" value="${v}" />
+      </div>`);
+      const input = $<HTMLInputElement>("input", row);
+      const val = $(".sval", row);
+      const paint = () => {
+        const f = ((Number(input.value) - sl.min) / (sl.max - sl.min)) * 100;
+        input.style.setProperty("--f", `${f}%`);
+      };
+      paint();
+      input.oninput = () => {
+        const nv = Number(input.value);
+        (project.params as any)[sl.key] = nv;
+        val.textContent = sl.fmt(nv);
+        paint();
+        drawEq($<HTMLCanvasElement>("#eq"), project.params);
+        sendParams(true);
+      };
+      input.ondblclick = () => toast(sl.help);
+      s.appendChild(row);
+    }
+    secs.appendChild(s);
+  }
+  requestAnimationFrame(() => drawEq($<HTMLCanvasElement>("#eq"), project.params));
+  updatePanelInfo();
+}
+
+function updatePanelInfo() {
+  const box = $("#analysis");
+  if (!box) return;
+  const rows = analysisRows(project);
+  box.innerHTML = rows.length
+    ? rows.map((r) => `<div class="arow ${r.tone}" title="${esc(r.hint)}"><span>${r.label}</span><b>${r.value}</b></div>`).join("")
+    : `<div class="arow"><span>L'analyse de ta voix apparaîtra ici après le premier enregistrement.</span></div>`;
+  const card = document.querySelector(".auto-card");
+  if (card) {
+    card.classList.toggle("is-auto", project.auto_enabled);
+    $(".auto-title", card).textContent = `Traitement ${project.auto_enabled ? "automatique" : "manuel"}`;
+  }
+}
+
+function sendParams(manual: boolean) {
+  clearTimeout(paramTimer);
+  if (manual && project.auto_enabled) {
+    project.auto_enabled = false;
+    updatePanelInfo();
+    $(".auto-sub").textContent = "Tes réglages. Clique sur Auto pour revenir aux réglages calculés.";
+  }
+  const params: Params = { ...project.params };
+  paramTimer = window.setTimeout(() => safe(call("set_params", { params, manual })), 60);
+}
+
+// ---------------------------------------------------------------- import / export
+
+async function importAudio() {
+  if (busy || recording) return;
+  const path = await pickAudioFile();
+  if (!path) return;
+  await safe(call("import_audio", { path, at: project.len }));
+}
+
+async function openExport() {
+  if (project.len === 0) return toast("Rien à exporter pour l'instant.", "error");
+  if (busy) return toast("Patiente : une opération est en cours.", "error");
+  const def = await call<string>("default_export_path");
+  const sel = wave.sel;
+  const modal = h(`<div class="modal-bg"><div class="modal">
+    <h2>Exporter</h2>
+    <label>Fichier
+      <div class="path-row"><input id="ex-path" value="${esc(def)}" /><button class="btn ghost small" id="ex-browse">Parcourir…</button></div>
+    </label>
+    <div class="grid2">
+      <label>Contenu
+        <select id="ex-what"><option value="all">Tout le projet (${fmtTime(project.len, 0)})</option>${sel ? `<option value="sel">La sélection (${((sel.b - sel.a) / SR).toFixed(1)} s)</option>` : ""}</select>
+      </label>
+      <label>Son
+        <select id="ex-proc"><option value="1">Traité ✨ (recommandé)</option><option value="0">Original, juste monté</option></select>
+      </label>
+      <label>Format
+        <select id="ex-bits"><option value="24">WAV 24 bits (qualité max)</option><option value="16">WAV 16 bits (plus léger)</option></select>
+      </label>
+      <label>Canaux
+        <select id="ex-ch"><option value="2">Stéréo (pour montage vidéo)</option><option value="1">Mono</option></select>
+      </label>
+    </div>
+    <p class="note">48 kHz · volume final ${project.params.target_lufs} LUFS, pics ≤ ${project.params.ceiling_db} dBTP. Prêt pour Premiere, CapCut, DaVinci, FL Studio.</p>
+    <div class="modal-actions"><button class="btn ghost" id="ex-cancel">Annuler</button><button class="btn primary" id="ex-go">Exporter</button></div>
+  </div></div>`);
+  document.body.appendChild(modal);
+  const close = () => modal.remove();
+  $("#ex-cancel", modal).onclick = close;
+  modal.onclick = (e) => e.target === modal && close();
+  $("#ex-browse", modal).onclick = async () => {
+    const p = await pickSavePath($<HTMLInputElement>("#ex-path", modal).value);
+    if (p) $<HTMLInputElement>("#ex-path", modal).value = p;
+  };
+  $("#ex-go", modal).onclick = async () => {
+    const what = $<HTMLSelectElement>("#ex-what", modal).value;
+    const req = {
+      path: $<HTMLInputElement>("#ex-path", modal).value,
+      channels: Number($<HTMLSelectElement>("#ex-ch", modal).value),
+      bits: Number($<HTMLSelectElement>("#ex-bits", modal).value),
+      processed: $<HTMLSelectElement>("#ex-proc", modal).value === "1",
+      start: what === "sel" && sel ? Math.round(sel.a) : null,
+      end: what === "sel" && sel ? Math.round(sel.b) : null,
+    };
+    close();
+    await safe(call("export", { req }));
+  };
+}
+
+// ---------------------------------------------------------------- keyboard
+
+window.addEventListener("keydown", (e) => {
+  if (!wave || !document.querySelector(".editor")) return;
+  const tag = (e.target as HTMLElement).tagName;
+  if (tag === "INPUT" && (e.target as HTMLInputElement).type !== "range") return;
+  if (tag === "SELECT") return;
+  if (document.querySelector(".modal-bg")) {
+    if (e.key === "Escape") document.querySelector(".modal-bg")!.remove();
+    return;
+  }
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (e.code === "Space") {
+    e.preventDefault();
+    togglePlay();
+  } else if (e.key === "r" || e.key === "R") {
+    if (!ctrl) {
+      e.preventDefault();
+      toggleRecord();
+    }
+  } else if (e.key === "Delete" || e.key === "Backspace") {
+    e.preventDefault();
+    cutSelection();
+  } else if (ctrl && (e.key === "z" || e.key === "Z")) {
+    e.preventDefault();
+    doEdit(e.shiftKey ? "redo" : "undo");
+  } else if (ctrl && (e.key === "y" || e.key === "Y")) {
+    e.preventDefault();
+    doEdit("redo");
+  } else if (ctrl && (e.key === "e" || e.key === "E")) {
+    e.preventDefault();
+    openExport();
+  } else if (e.key === "+" || e.key === "=") {
+    wave.zoom(0.5);
+  } else if (e.key === "-") {
+    wave.zoom(2);
+  } else if (e.key === "0") {
+    wave.showAll();
+  } else if (e.key === "a" || e.key === "A") {
+    setBypass(!bypass);
+  } else if (e.key === "Escape") {
+    wave.sel = null;
+    wave.invalidate();
+    updateSelectionInfo();
+  } else if (e.key === "Home") {
+    wave.cursor = 0;
+    wave.setView(0, wave.span());
+  } else if (e.key === "End") {
+    wave.cursor = project.len;
+    wave.setView(project.len - wave.span() * 0.9, project.len + wave.span() * 0.1);
+  } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    const d = (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 5 : 1) * SR;
+    wave.cursor = Math.max(0, Math.min(project.len, wave.cursor + d));
+    wave.follow(wave.cursor);
+    wave.invalidate();
+    updateSelectionInfo();
+    if (playing) startPlay();
+  }
+});
+
+// Disable the browser context menu & text selection feel of a web page.
+window.addEventListener("contextmenu", (e) => {
+  if (isTauri) e.preventDefault();
+});
+
+showHome();

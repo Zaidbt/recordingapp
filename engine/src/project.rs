@@ -29,6 +29,8 @@ struct ProjectFile {
     gain_db: f32,
     bypass_gain_db: f32,
     loudness_valid: bool,
+    auto_enabled: bool,
+    lufs: f32,
 }
 
 impl Default for ProjectFile {
@@ -44,6 +46,8 @@ impl Default for ProjectFile {
             gain_db: 0.0,
             bypass_gain_db: 0.0,
             loudness_valid: false,
+            auto_enabled: true,
+            lufs: 0.0,
         }
     }
 }
@@ -60,6 +64,10 @@ pub struct Project {
     /// Gain that level-matches the unprocessed original for A/B comparison.
     pub bypass_gain_db: f32,
     pub loudness_valid: bool,
+    /// Loudness reached with the current gains (LUFS).
+    pub lufs: f32,
+    /// When on, settings are re-derived automatically after each new take.
+    pub auto_enabled: bool,
     undo: Vec<Vec<Clip>>,
     redo: Vec<Vec<Clip>>,
 }
@@ -85,6 +93,8 @@ impl Project {
             gain_db: 0.0,
             bypass_gain_db: 0.0,
             loudness_valid: false,
+            lufs: 0.0,
+            auto_enabled: true,
             undo: vec![],
             redo: vec![],
         };
@@ -115,6 +125,8 @@ impl Project {
             gain_db: f.gain_db,
             bypass_gain_db: f.bypass_gain_db,
             loudness_valid: f.loudness_valid,
+            lufs: f.lufs,
+            auto_enabled: f.auto_enabled,
             undo: vec![],
             redo: vec![],
         })
@@ -134,6 +146,8 @@ impl Project {
             gain_db: self.gain_db,
             bypass_gain_db: self.bypass_gain_db,
             loudness_valid: self.loudness_valid,
+            auto_enabled: self.auto_enabled,
+            lufs: self.lufs,
         };
         let tmp = self.dir.join("project.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&f)?)?;
@@ -267,6 +281,13 @@ impl Project {
         self.reanalyze();
         self.params = analysis::auto_params(&self.report, &self.params);
         self.loudness_valid = false;
+    }
+
+    pub fn set_gains(&mut self, g: Gains) {
+        self.gain_db = g.gain_db;
+        self.bypass_gain_db = g.bypass_gain_db;
+        self.lufs = g.lufs;
+        self.loudness_valid = true;
     }
 
     pub fn chain(&self) -> Chain {
@@ -541,3 +562,11 @@ pub fn import_file(
     r
 }
 
+
+/// Name and duration (seconds) of the project in `dir`, without loading audio.
+pub fn peek(dir: &Path) -> Option<(String, f32)> {
+    let txt = std::fs::read_to_string(dir.join("project.json")).ok()?;
+    let f: ProjectFile = serde_json::from_str(&txt).ok()?;
+    let len: usize = f.clips.iter().map(|c| c.len()).sum();
+    Some((f.name, len as f32 / SR as f32))
+}
