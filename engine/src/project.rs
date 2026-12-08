@@ -924,6 +924,20 @@ impl NrPlan {
 /// Render a voice effect on the timeline range [a, b), plus its tail mixed
 /// over what follows. Returns (end of the replaced range, new audio).
 /// Works on the cleaned voice (AI denoise + noise print already applied).
+/// Manual click repair of [a, b): the repaired cleaned audio of the selection.
+pub fn render_click_repair(tl: &Timeline, a: usize, b: usize) -> (usize, Vec<f32>) {
+    let b = b.min(tl.len());
+    let pad = 2048usize;
+    let s = a.saturating_sub(pad);
+    let e = (b + pad).min(tl.len());
+    let mut dry = vec![0f32; e - s];
+    let mut wet = vec![0f32; e - s];
+    tl.render(s, &mut dry, &mut wet);
+    let clicks = crate::declick::find_manual(&wet, a - s, b - s);
+    crate::declick::repair(&mut wet, &clicks);
+    (clicks.len(), wet[a - s..b - s].to_vec())
+}
+
 pub fn render_effect(tl: &Timeline, a: usize, b: usize, fx: crate::fx::Effect) -> (usize, Vec<f32>) {
     let len = tl.len();
     let b = b.min(len);

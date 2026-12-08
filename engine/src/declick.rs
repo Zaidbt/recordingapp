@@ -118,17 +118,35 @@ pub fn detect_long(x: &[f32], sensitivity: f32) -> Vec<Click> {
 
 /// Find the mouth clicks of `x` (48 kHz mono).
 pub fn detect(x: &[f32], sensitivity: f32) -> Vec<Click> {
-    if sensitivity <= 0.0 || x.len() < 4 * BLOCK {
+    detect_with(x, sensitivity, true, 0, x.len())
+}
+
+/// Manual repair: the user selected [a, b) around a click. Everything that
+/// sticks out of the AR prediction there is a click (no voice protections,
+/// highest sensitivity); if nothing does, the biggest error peak is it.
+pub fn find_manual(x: &[f32], a: usize, b: usize) -> Vec<Click> {
+    let b = b.min(x.len());
+    if b <= a || x.len() < 4 * BLOCK {
         return vec![];
     }
-    let k_thr = threshold(sensitivity);
-    // Mouth clicks live in the mids / highs; the voice's body does not.
+    if b - a <= 720 {
+        return vec![(a, b)]; // a tight selection (<= 15 ms) is the click
+    }
+    let found = detect_with(x, 10.0, false, a, b);
+    if !found.is_empty() {
+        return found;
+    }
+    let (_, e) = hp_error(x);
+    let peak = (a..b).max_by(|&i, &j| e[i].abs().partial_cmp(&e[j].abs()).unwrap()).unwrap_or(a);
+    vec![(peak.saturating_sub(72).max(a), (peak + 144).min(b))]
+}
+
+/// High-passed signal and its block-wise AR prediction error.
+fn hp_error(x: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let (mut h1, mut h2) = (Biquad::identity(), Biquad::identity());
     h1.set_highpass(1200.0, 0.54);
     h2.set_highpass(1200.0, 1.31);
     let xh: Vec<f32> = x.iter().map(|&v| h2.process(h1.process(v))).collect();
-
-    // Prediction error of a block-wise AR model (fitted on the block +/- half).
     let n = xh.len();
     let mut e = vec![0f32; n];
     let mut r = vec![0f64; ORDER + 1];
@@ -149,6 +167,17 @@ pub fn detect(x: &[f32], sensitivity: f32) -> Vec<Click> {
         }
         s += BLOCK;
     }
+    (xh, e)
+}
+
+fn detect_with(x: &[f32], sensitivity: f32, protect: bool, lo: usize, hi: usize) -> Vec<Click> {
+    if sensitivity <= 0.0 || x.len() < 4 * BLOCK {
+        return vec![];
+    }
+    let k_thr = threshold(sensitivity);
+    // Mouth clicks live in the mids / highs; the voice's body does not.
+    let (xh, e) = hp_error(x);
+    let n = xh.len();
     // Local error level: median |e| of 256-sample cells, then the median of
     // the cells within +/- 24 ms (robust: a click does not raise it).
     const CELL: usize = 256;
@@ -178,7 +207,7 @@ pub fn detect(x: &[f32], sensitivity: f32) -> Vec<Click> {
 
     // Candidates, grouped into events.
     let mut events: Vec<(usize, usize, f32)> = Vec::new(); // start, end, peak ratio
-    for i in 0..n {
+    for i in lo..hi.min(n) {
         let thr = k_thr * level[i / CELL].max(floor);
         let a = e[i].abs();
         if a > thr {
@@ -194,15 +223,15 @@ pub fn detect(x: &[f32], sensitivity: f32) -> Vec<Click> {
 
     let mut out: Vec<Click> = Vec::new();
     for (a, b, _) in events {
-        if b - a > MAX_LEN {
+        if b - a > if protect { MAX_LEN } else { 2 * MAX_LEN } {
             continue; // a long burst is a sound (fricative, laugh), not a click
         }
-        if is_periodic(x, &e, a, b) || is_plosive(x, &xh, a, b) {
+        if protect && (is_periodic(x, &e, a, b) || is_plosive(x, &xh, a, b)) {
             continue;
         }
         // Widen: the click's own ringing (iZotope "click widening").
-        let s = a.saturating_sub(24);
-        let t = (b + 72).min(n);
+        let s = a.saturating_sub(24).max(lo);
+        let t = (b + 72).min(n).min(hi.max(lo + 1));
         match out.last_mut() {
             Some(last) if s <= last.1 => last.1 = t,
             _ => out.push((s, t)),
@@ -404,5 +433,28 @@ mod tests {
         repair(&mut y, &[(4000, 4060)]);
         let err: f32 = (4000..4060).map(|i| (y[i] - x[i]).powi(2)).sum::<f32>() / 60.0;
         assert!(err < 1e-4, "interpolation error {err}");
+    }
+}
+
+#[cfg(test)]
+mod manual_tests {
+    use super::*;
+
+    #[test]
+    fn manual_finds_a_click_in_a_rough_selection() {
+        let n = 48000;
+        let mut x: Vec<f32> = (0..n)
+            .map(|i| 0.3 * (i as f32 * 2.0 * std::f32::consts::PI * 180.0 / 48000.0).sin())
+            .collect();
+        let clean = x.clone();
+        for k in 0..30 {
+            x[24000 + k] += 0.4 * if k % 2 == 0 { 1.0 } else { -1.0 } * (1.0 - k as f32 / 30.0);
+        }
+        // 200 ms selection around the click.
+        let c = find_manual(&x, 19200, 28800);
+        assert!(c.iter().any(|&(a, b)| a <= 24005 && b >= 24025), "{c:?}");
+        repair(&mut x, &c);
+        let err: f32 = (24000..24030).map(|i| (x[i] - clean[i]).abs()).fold(0.0, f32::max);
+        assert!(err < 0.05, "residual {err}");
     }
 }

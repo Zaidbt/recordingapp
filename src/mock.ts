@@ -191,6 +191,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "set_script":
         localStorage.setItem("mockScript", a.text);
         return null as T;
+      case "repair_click":
+        message = "1 clic(s) réparé(s).";
+        revision++;
+        return null as T;
       case "apply_effect":
         gains.push([a.start, a.end, 0.5]);
         message = `Effet « ${a.label} » appliqué.`;

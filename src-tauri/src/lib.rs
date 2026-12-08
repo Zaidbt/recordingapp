@@ -963,6 +963,41 @@ fn apply_effect(app: State<App>, start: usize, end: usize, effect: vox_engine::f
 }
 
 #[tauri::command]
+fn repair_click(app: State<App>, start: usize, end: usize) -> R<()> {
+    app.stop_player();
+    if end <= start + 16 {
+        return Err("Sélectionne d'abord autour du clic (même grossièrement).".into());
+    }
+    if end - start > SR as usize * 3 {
+        return Err("Sélection trop longue : prends juste autour du clic (moins de 3 s).".into());
+    }
+    let tl = {
+        let g = app.project.read();
+        g.as_ref().ok_or("aucun projet")?.timeline.clone()
+    };
+    let proj = app.project.clone();
+    let sched = GainsScheduler::from(&*app);
+    app.run_job("Réparer clic", move |prog| {
+        prog("Recherche du clic", 0.3);
+        let (n, samples) = vox_engine::project::render_click_repair(&tl, start, end);
+        if n == 0 {
+            return Ok("Aucun clic trouvé dans la sélection.".into());
+        }
+        let mut g = proj.write();
+        let p = g.as_mut().ok_or("projet fermé")?;
+        if !Arc::ptr_eq(&p.timeline, &tl) {
+            return Err("le projet a changé pendant le calcul, relance.".into());
+        }
+        let to = start + samples.len();
+        p.insert_baked(start, to, &samples, "Clic réparé").map_err(err)?;
+        p.save().map_err(err)?;
+        drop(g);
+        sched.schedule(300);
+        Ok(format!("{n} clic(s) réparé(s). Ctrl+Z pour annuler."))
+    })
+}
+
+#[tauri::command]
 fn crop(app: State<App>, start: usize, end: usize) -> R<String> {
     edit(&app, |p| {
         p.crop(start, end);
@@ -1198,6 +1233,7 @@ pub fn run() {
             toggle_mute,
             find_breaths,
             apply_effect,
+            repair_click,
             get_script,
             set_script,
             apply_nr,

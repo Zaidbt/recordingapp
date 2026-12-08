@@ -207,6 +207,7 @@ function showEditor(p: ProjectView) {
       <div class="edit-bar">
         <button class="btn small" id="cut" title="Supprimer la sélection (Suppr)">✂ Couper</button>
         <button class="btn small" id="crop" title="Garder seulement la sélection">⌗ Garder</button>
+        <button class="btn small" id="declick" title="Réparer un clic de bouche : sélectionne grossièrement autour du clic puis C">🩹 Clic</button>
         <button class="btn small" id="fx" title="Effets de voix sur la sélection : téléphone, radio, monstre… (E)">🎭 Effets</button>
         <button class="btn small" id="mute" title="Rendre la sélection muette, sans changer la durée (M). Encore une fois = rétablir le son.">🔇 Muet</button>
         <button class="btn small" id="undo" title="Annuler (Ctrl+Z)">↶</button>
@@ -276,6 +277,7 @@ function showEditor(p: ProjectView) {
     e.stopPropagation();
     openEffects();
   };
+  $("#declick").onclick = () => repairClick();
   const cd = $<HTMLSelectElement>("#countdown");
   cd.value = localStorage.getItem("countdown") ?? "3";
   cd.onchange = () => localStorage.setItem("countdown", cd.value);
@@ -683,6 +685,13 @@ function toggleText() {
   $("#text-toggle").classList.toggle("on", prompter.visible);
   wave.invalidate();
   window.dispatchEvent(new Event("resize"));
+}
+
+async function repairClick() {
+  const s = wave.sel;
+  if (!s || s.b - s.a < 16) return toast("Sélectionne grossièrement autour du clic (même 200 ms), puis C.", "error");
+  if (busy || recording) return toast("Patiente : une opération est en cours.", "error");
+  await safe(call("repair_click", { start: Math.round(s.a), end: Math.round(s.b) }));
 }
 
 function openEffects() {
@@ -1211,6 +1220,8 @@ window.addEventListener("keydown", (e) => {
     toggleText();
   } else if ((e.key === "e" || e.key === "E") && !ctrl) {
     openEffects();
+  } else if ((e.key === "c" || e.key === "C") && !ctrl) {
+    repairClick();
   } else if ((e.key === "u" || e.key === "U") && !ctrl) {
     openMusicDialog();
   } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && prompter?.visible) {
