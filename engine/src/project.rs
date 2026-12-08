@@ -11,6 +11,7 @@ use crate::analysis::{self, Report};
 use crate::chain::{Analysis, Chain, Params};
 use crate::dsp::Limiter;
 use crate::io;
+use crate::noiseprint::{self, NoiseProfile};
 use crate::source::{F32Writer, Source, SourceMeta};
 use crate::timeline::{Clip, Timeline};
 
@@ -31,6 +32,7 @@ struct ProjectFile {
     loudness_valid: bool,
     auto_enabled: bool,
     lufs: f32,
+    noise_profile: Option<NoiseProfile>,
 }
 
 impl Default for ProjectFile {
@@ -48,6 +50,7 @@ impl Default for ProjectFile {
             loudness_valid: false,
             auto_enabled: true,
             lufs: 0.0,
+            noise_profile: None,
         }
     }
 }
@@ -68,6 +71,8 @@ pub struct Project {
     pub lufs: f32,
     /// When on, settings are re-derived automatically after each new take.
     pub auto_enabled: bool,
+    /// Learned room-noise spectrum (noise print).
+    pub noise_profile: Option<NoiseProfile>,
     undo: Vec<Vec<Clip>>,
     redo: Vec<Vec<Clip>>,
 }
@@ -95,6 +100,7 @@ impl Project {
             loudness_valid: false,
             lufs: 0.0,
             auto_enabled: true,
+            noise_profile: None,
             undo: vec![],
             redo: vec![],
         };
@@ -115,7 +121,7 @@ impl Project {
                 Err(e) => eprintln!("source {} illisible: {e:#}", m.name),
             }
         }
-        Ok(Self {
+        let p = Self {
             dir: dir.to_path_buf(),
             name: f.name,
             next_id: f.next_id,
@@ -127,9 +133,81 @@ impl Project {
             loudness_valid: f.loudness_valid,
             lufs: f.lufs,
             auto_enabled: f.auto_enabled,
+            noise_profile: f.noise_profile,
             undo: vec![],
             redo: vec![],
-        })
+        };
+        p.cleanup_files();
+        Ok(p)
+    }
+
+    /// Delete audio files no source uses any more (old noise-print versions).
+    pub fn cleanup_files(&self) {
+        let used: std::collections::HashSet<String> = self.timeline.sources.values().flat_map(|s| s.files()).collect();
+        if let Ok(rd) = std::fs::read_dir(self.audio_dir()) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("nr_") && !used.contains(&name) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    /// Settings fingerprint of the noise-print reduction (None = off).
+    pub fn nr_key(&self) -> Option<String> {
+        let prof = self.noise_profile.as_ref()?;
+        if self.params.nr_db <= 0.05 {
+            return None;
+        }
+        Some(format!("{:.1}_{:.2}_{:x}", self.params.nr_db, self.params.nr_sens, prof.hash()))
+    }
+
+    /// Learn the noise print: on [a, b) if given, else automatically on the pauses.
+    pub fn learn_noise(&mut self, range: Option<(usize, usize)>) -> bool {
+        match noiseprint::learn(&self.timeline, range) {
+            Some(p) => {
+                self.noise_profile = Some(p);
+                if self.params.nr_db <= 0.05 {
+                    self.params.nr_db = 14.0;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What needs (re)building for the noise-print reduction to be up to date.
+    pub fn nr_plan(&self) -> NrPlan {
+        let key = self.nr_key();
+        let todo = self
+            .timeline
+            .sources
+            .values()
+            .filter(|s| s.meta.nr_key != key)
+            .cloned()
+            .collect();
+        NrPlan {
+            audio_dir: self.audio_dir(),
+            key,
+            profile: self.noise_profile.clone(),
+            nr_db: self.params.nr_db,
+            sens: self.params.nr_sens,
+            todo,
+        }
+    }
+
+    /// Swap in sources rebuilt by `build_nr`.
+    pub fn replace_sources(&mut self, built: Vec<Source>) {
+        if built.is_empty() {
+            return;
+        }
+        let mut t = (*self.timeline).clone();
+        for s in built {
+            t.sources.insert(s.meta.id, Arc::new(s));
+        }
+        self.timeline = Arc::new(t);
+        self.loudness_valid = false;
     }
 
     pub fn save(&self) -> Result<()> {
@@ -148,6 +226,7 @@ impl Project {
             loudness_valid: self.loudness_valid,
             auto_enabled: self.auto_enabled,
             lufs: self.lufs,
+            noise_profile: self.noise_profile.clone(),
         };
         let tmp = self.dir.join("project.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&f)?)?;
@@ -276,11 +355,39 @@ impl Project {
         self.loudness_valid = false;
     }
 
-    /// Apply the automatic settings.
+    /// Apply the automatic settings (noise print included, unless the user
+    /// taught one on a selection).
     pub fn auto(&mut self) {
         self.reanalyze();
-        self.params = analysis::auto_params(&self.report, &self.params);
+        let a = &self.report.analysis;
+        let snr = a.speech_db - a.noise_db;
+        if !self.noise_profile.as_ref().map(|p| p.manual).unwrap_or(false) {
+            self.noise_profile = noiseprint::learn(&self.timeline, None);
+        }
+        let mut p = analysis::auto_params(&self.report, &self.params);
+        p.nr_db = if self.noise_profile.is_none() {
+            0.0
+        } else if snr < 30.0 {
+            18.0
+        } else if snr < 40.0 {
+            14.0
+        } else if snr < 50.0 {
+            10.0
+        } else {
+            6.0
+        };
+        p.nr_sens = 6.0;
+        self.params = p;
         self.loudness_valid = false;
+    }
+
+    /// After the noise print changed the audio: re-measure, and re-derive the
+    /// automatic settings (keeping the noise-print ones) when Auto is on.
+    pub fn after_nr(&mut self) {
+        self.reanalyze();
+        if self.auto_enabled {
+            self.params = analysis::auto_params(&self.report, &self.params);
+        }
     }
 
     pub fn set_gains(&mut self, g: Gains) {
@@ -309,6 +416,7 @@ fn measure(tl: &Timeline, chain: &Chain, mode: Mode) -> f64 {
             (s, s + seg)
         }).collect()
     };
+    let mut orig = vec![0f32; 1 << 14];
     let mut raw = vec![0f32; 1 << 14];
     let mut clean = vec![0f32; 1 << 14];
     let mut out = vec![0f32; 1 << 14];
@@ -317,15 +425,15 @@ fn measure(tl: &Timeline, chain: &Chain, mode: Mode) -> f64 {
         let mut pos = a;
         while pos < b {
             let want = (b - pos).min(raw.len());
-            let n = tl.render(pos, &mut raw[..want], &mut clean[..want]);
+            let n = tl.render3(pos, Some(&mut orig[..want]), &mut raw[..want], &mut clean[..want]);
             if n == 0 {
                 break;
             }
             for i in 0..n {
                 out[i] = match mode {
                     Mode::Pre => ch.process_pre(raw[i], clean[i]),
-                    Mode::Full => ch.process(raw[i], clean[i]),
-                    Mode::Raw => raw[i],
+                    Mode::Full => ch.process(orig[i], raw[i], clean[i]),
+                    Mode::Raw => orig[i],
                 };
             }
             m.add_frames_f32(&out[..n]).ok();
@@ -398,6 +506,7 @@ pub fn render_processed(
     write: &mut dyn FnMut(&[f32]) -> Result<()>,
 ) -> Result<()> {
     let b = b.min(tl.len());
+    let mut orig = vec![0f32; 1 << 15];
     let mut raw = vec![0f32; 1 << 15];
     let mut clean = vec![0f32; 1 << 15];
     let mut out = vec![0f32; 1 << 15];
@@ -405,13 +514,13 @@ pub fn render_processed(
     let mut skip = Limiter::LATENCY;
     while pos < b {
         let want = (b - pos).min(raw.len());
-        let n = tl.render(pos, &mut raw[..want], &mut clean[..want]);
+        let n = tl.render3(pos, Some(&mut orig[..want]), &mut raw[..want], &mut clean[..want]);
         if n == 0 {
             break;
         }
         let mut o = 0;
         for i in 0..n {
-            let y = chain.process(raw[i], clean[i]);
+            let y = chain.process(orig[i], raw[i], clean[i]);
             if skip > 0 {
                 skip -= 1;
             } else {
@@ -423,7 +532,7 @@ pub fn render_processed(
         pos += n;
     }
     // Flush the limiter's look-ahead.
-    let tail: Vec<f32> = (0..Limiter::LATENCY - skip).map(|_| chain.process(0.0, 0.0)).collect();
+    let tail: Vec<f32> = (0..Limiter::LATENCY - skip).map(|_| chain.process(0.0, 0.0, 0.0)).collect();
     write(&tail)?;
     Ok(())
 }
@@ -456,16 +565,17 @@ pub fn export_wav(
                 w.write(x)
             })?;
         } else {
+            let mut orig = vec![0f32; 1 << 15];
             let mut raw = vec![0f32; 1 << 15];
             let mut clean = vec![0f32; 1 << 15];
             let mut pos = a;
             while pos < b {
                 let want = (b - pos).min(raw.len());
-                let n = tl.render(pos, &mut raw[..want], &mut clean[..want]);
+                let n = tl.render3(pos, Some(&mut orig[..want]), &mut raw[..want], &mut clean[..want]);
                 if n == 0 {
                     break;
                 }
-                w.write(&raw[..n])?;
+                w.write(&orig[..n])?;
                 pos += n;
             }
         }
@@ -538,7 +648,7 @@ pub fn prepare_source(
         crate::denoise::denoise(x, &mut w, &mut |f| progress("Réduction de bruit (IA)", f))?;
         w.finish()?;
     }
-    let meta = SourceMeta { id, name: name.to_string(), len: 0, raw_file, clean_file };
+    let meta = SourceMeta { id, name: name.to_string(), len: 0, raw_file, clean_file, nr_file: None, nr_clean_file: None, nr_key: None };
     Ok(PreparedSource { source: Source::open(audio_dir, meta)? })
 }
 
@@ -569,4 +679,67 @@ pub fn peek(dir: &Path) -> Option<(String, f32)> {
     let f: ProjectFile = serde_json::from_str(&txt).ok()?;
     let len: usize = f.clips.iter().map(|c| c.len()).sum();
     Some((f.name, len as f32 / SR as f32))
+}
+
+/// Work order for the noise-print reduction (built without the project lock).
+pub struct NrPlan {
+    pub audio_dir: PathBuf,
+    pub key: Option<String>,
+    pub profile: Option<NoiseProfile>,
+    pub nr_db: f32,
+    pub sens: f32,
+    pub todo: Vec<Arc<Source>>,
+}
+
+impl NrPlan {
+    pub fn is_empty(&self) -> bool {
+        self.todo.is_empty()
+    }
+
+    /// Rebuild every source of the plan. Progress: (label, 0..1).
+    pub fn run(&self, progress: &mut dyn FnMut(&str, f32)) -> Result<Vec<Source>> {
+        let n = self.todo.len().max(1) as f32;
+        let mut out = Vec::new();
+        for (i, src) in self.todo.iter().enumerate() {
+            let base = i as f32 / n;
+            let mut meta = src.meta.clone();
+            match (&self.key, &self.profile) {
+                (Some(key), Some(prof)) => {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let nr_file = format!("nr_{:04}_{stamp}.dry.f32", meta.id);
+                    let nr_clean_file = format!("nr_{:04}_{stamp}.wet.f32", meta.id);
+                    // AI denoise already ran on the raw take (clean file); the noise
+                    // print now removes what is left, from both signals.
+                    let wet_profile = if prof.power_wet.len() == prof.power.len() { &prof.power_wet } else { &prof.power };
+                    {
+                        let mut w = F32Writer::create(&self.audio_dir.join(&nr_file))?;
+                        noiseprint::reduce(src.raw(), &prof.power, self.nr_db, self.sens, &mut w, &mut |f| {
+                            progress("Retrait du bruit de fond (empreinte)", base + f / n * 0.5)
+                        })?;
+                        w.finish()?;
+                    }
+                    {
+                        let mut w = F32Writer::create(&self.audio_dir.join(&nr_clean_file))?;
+                        noiseprint::reduce(src.clean(), wet_profile, self.nr_db, self.sens, &mut w, &mut |f| {
+                            progress("Retrait du bruit de fond (empreinte)", base + (0.5 + f * 0.5) / n)
+                        })?;
+                        w.finish()?;
+                    }
+                    meta.nr_file = Some(nr_file);
+                    meta.nr_clean_file = Some(nr_clean_file);
+                    meta.nr_key = Some(key.clone());
+                }
+                _ => {
+                    meta.nr_file = None;
+                    meta.nr_clean_file = None;
+                    meta.nr_key = None;
+                }
+            }
+            out.push(Source::open(&self.audio_dir, meta)?);
+        }
+        Ok(out)
+    }
 }

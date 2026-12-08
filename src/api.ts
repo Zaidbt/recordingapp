@@ -33,6 +33,8 @@ export async function pickSavePath(defaultPath: string): Promise<string | null> 
 export interface Params {
   hpf_hz: number;
   denoise: number;
+  nr_db: number;
+  nr_sens: number;
   breath_db: number;
   gate_rel_db: number;
   eq_low: number;
@@ -80,6 +82,13 @@ export interface ProjectView {
   can_undo: boolean;
   can_redo: boolean;
   revision: number;
+  noise: NoiseInfo | null;
+}
+
+export interface NoiseInfo {
+  seconds: number;
+  manual: boolean;
+  applied: boolean;
 }
 
 export interface Job {

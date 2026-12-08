@@ -120,6 +120,7 @@ impl Player {
                 (ch, live.version.load(Ordering::Relaxed))
             };
             const BLOCK: usize = 1024;
+            let mut orig = vec![0f32; BLOCK];
             let mut raw = vec![0f32; BLOCK];
             let mut clean = vec![0f32; BLOCK];
             let mut pos = from;
@@ -138,14 +139,17 @@ impl Player {
                     ver = v;
                 }
                 if !done_rendering && prod.slots() >= (BLOCK as f64 / step) as usize + 8 {
-                    let n = if pos < to { tl.render(pos, &mut raw[..BLOCK.min(to - pos)], &mut clean[..BLOCK.min(to - pos)]) } else { 0 };
+                    let n = if pos < to { {
+                        let m = BLOCK.min(to - pos);
+                        tl.render3(pos, Some(&mut orig[..m]), &mut raw[..m], &mut clean[..m])
+                    } } else { 0 };
                     if n == 0 {
                         done_rendering = true;
                         continue;
                     }
                     pos += n;
                     for i in 0..n {
-                        hist.push(chain.process(raw[i], clean[i]));
+                        hist.push(chain.process(orig[i], raw[i], clean[i]));
                     }
                     // hist[k] is input sample k; produce outputs while 4 points are available.
                     while (t.floor() as usize) + 2 < hist.len() {

@@ -122,3 +122,59 @@ fn auto_silences_and_export() {
     assert!(x.iter().all(|v| v.abs() <= 0.9));
     let _ = read_f32_file;
 }
+
+fn level_db(x: &[f32]) -> f32 {
+    10.0 * (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32 + 1e-20).log10()
+}
+
+#[test]
+fn noise_print_removes_room_noise_and_keeps_voice() {
+    let (dir, mut p) = project_with(12.0, 48_000);
+    let sr = 48_000usize;
+    // 2.8-3.9 s is a pause in the fake voice: only room noise there.
+    let (na, nb) = (sr * 28 / 10, sr * 39 / 10);
+    assert!(!p.learn_noise(Some((na, na + 100))), "too short a selection must be refused");
+    assert!(p.learn_noise(Some((na, nb))));
+    assert!(p.noise_profile.as_ref().unwrap().manual);
+    assert!(p.params.nr_db > 0.0);
+    let plan = p.nr_plan();
+    assert!(!plan.is_empty());
+    let built = plan.run(&mut |_, _| {}).unwrap();
+    p.replace_sources(built);
+    p.after_nr();
+    p.save().unwrap();
+    assert!(p.nr_plan().is_empty(), "sources are up to date");
+
+    let src = p.timeline.sources.values().next().unwrap().clone();
+    assert_eq!(src.dry().len(), src.raw().len());
+    // Another pause (6.8-7.9 s) was not used for learning: noise must drop a lot.
+    let (pa, pb) = (sr * 68 / 10, sr * 79 / 10);
+    let drop = level_db(&src.raw()[pa..pb]) - level_db(&src.dry()[pa..pb]);
+    assert!(drop > 10.0, "room noise only lowered by {drop:.1} dB");
+    // Voice (0.2-2.4 s) keeps its level.
+    let (va, vb) = (sr / 5, sr * 24 / 10);
+    let diff = (level_db(&src.raw()[va..vb]) - level_db(&src.dry()[va..vb])).abs();
+    assert!(diff < 1.0, "voice level changed by {diff:.2} dB");
+
+    // Persisted: reopening uses the cleaned files without rebuilding.
+    drop_project(p);
+    let mut p = Project::open(dir.path()).unwrap();
+    assert!(p.nr_plan().is_empty());
+    assert!(p.timeline.sources.values().next().unwrap().meta.nr_file.is_some());
+
+    // Turning it off goes back to the original and removes the files.
+    p.params.nr_db = 0.0;
+    let built = p.nr_plan().run(&mut |_, _| {}).unwrap();
+    p.replace_sources(built);
+    p.save().unwrap();
+    p.cleanup_files();
+    let src = p.timeline.sources.values().next().unwrap().clone();
+    assert!(src.meta.nr_file.is_none());
+    assert_eq!(src.dry()[pa..pb], src.raw()[pa..pb]);
+    let left = std::fs::read_dir(p.audio_dir()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("nr_")).count();
+    assert_eq!(left, 0, "unused noise-print files are deleted");
+}
+
+fn drop_project(p: Project) {
+    drop(p);
+}

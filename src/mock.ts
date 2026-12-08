@@ -14,10 +14,13 @@ let livePeaks: number[] = [];
 let message: string | null = null;
 let undo: number[] = [];
 let redo: number[] = [];
+let noise: { seconds: number; manual: boolean; applied: boolean } | null = { seconds: 9.4, manual: false, applied: true };
 
 const params: Params = {
   hpf_hz: 85,
   denoise: 0.82,
+  nr_db: 14,
+  nr_sens: 6,
   breath_db: 8,
   gate_rel_db: -32,
   eq_low: -1,
@@ -63,6 +66,7 @@ function project(): ProjectView {
     can_undo: undo.length > 0,
     can_redo: redo.length > 0,
     revision,
+    noise,
   };
 }
 
@@ -157,6 +161,15 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         Object.assign(params, a.params);
         revision++;
         return null;
+      case "learn_noise":
+        noise = { seconds: a.start == null ? 9.4 : (a.end - a.start) / SR, manual: a.start != null, applied: true };
+        if (params.nr_db === 0) params.nr_db = 14;
+        revision++;
+        return (a.start == null ? "Bruit appris automatiquement sur les pauses." : "Bruit appris sur ta sélection. Retrait en cours…") as T;
+      case "apply_nr":
+        if (noise) noise.applied = true;
+        revision++;
+        return null as T;
       case "run_auto":
         message = "Réglages automatiques appliqués.";
         revision++;

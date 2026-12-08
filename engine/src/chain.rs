@@ -1,5 +1,7 @@
 //! The voice processing chain.
 //!
+//! Noise-print reduction (noiseprint.rs) runs offline before this chain.
+//!
 //! Order: high-pass → noise reduction (mix of raw / AI-denoised) → expander
 //! (breaths & room tone) → 5-band EQ → peak control → compressor → de-esser → loudness gain →
 //! look-ahead limiter.
@@ -18,6 +20,11 @@ pub struct Params {
     pub hpf_hz: f32,
     /// AI noise reduction strength, 0..1.
     pub denoise: f32,
+    /// Noise-print reduction: how far the learned room noise is lowered (dB, 0 = off).
+    pub nr_db: f32,
+    /// Noise-print sensitivity: how far above the noise level a sound must be
+    /// to be kept (dB). Higher = removes more, but may eat soft voice.
+    pub nr_sens: f32,
     /// How much breaths / room tone between phrases are lowered (dB, 0 = off).
     pub breath_db: f32,
     /// Expander threshold relative to the voice level (dB, negative).
@@ -48,6 +55,8 @@ impl Default for Params {
         Self {
             hpf_hz: 80.0,
             denoise: 0.85,
+            nr_db: 0.0,
+            nr_sens: 6.0,
             breath_db: 8.0,
             gate_rel_db: -30.0,
             eq_low: 0.0,
@@ -172,13 +181,13 @@ impl Chain {
     }
 
     #[inline]
-    pub fn process(&mut self, raw: f32, clean: f32) -> f32 {
+    /// `orig` = untouched recording (for the A/B bypass), `dry` / `wet` = chain inputs.
+    pub fn process(&mut self, orig: f32, dry: f32, wet: f32) -> f32 {
         if self.bypass {
             // Level-matched original, delayed like the limiter so A/B stays in sync.
-            let y = self.lim.process(raw * self.bypass_gain, 1.0);
-            return y;
+            return self.lim.process(orig * self.bypass_gain, 1.0);
         }
-        let x = self.process_pre(raw, clean) * self.gain;
+        let x = self.process_pre(dry, wet) * self.gain;
         self.lim.process(x, self.ceiling)
     }
 }

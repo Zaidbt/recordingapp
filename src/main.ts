@@ -273,13 +273,14 @@ function updateSelectionInfo() {
   $("#sel-info").textContent = s ? `Sélection ${fmtTime(s.a)} → ${fmtTime(s.b)} (${((s.b - s.a) / SR).toFixed(2)} s)` : `Curseur ${fmtTime(wave.cursor)}`;
   $<HTMLButtonElement>("#cut").disabled = !s;
   $<HTMLButtonElement>("#crop").disabled = !s;
+  updateNoiseButton();
   if (!playing) $("#t-now").textContent = fmtTime(wave.cursor);
 }
 
 async function refreshProject() {
   const p = await call<ProjectView>("get_project");
   const lenChanged = p.len !== project.len || p.edit_points.join() !== project.edit_points.join();
-  const paramsChanged = JSON.stringify(p.params) !== JSON.stringify(project.params);
+  const paramsChanged = JSON.stringify(p.params) !== JSON.stringify(project.params) || JSON.stringify(p.noise) !== JSON.stringify(project.noise);
   project = p;
   if (lenChanged) wave.setLength(p.len, p.edit_points);
   updateProjectInfo();
@@ -580,6 +581,7 @@ function renderPanel() {
   const secs = $("#sections", el);
   for (const sec of SECTIONS) {
     const s = h(`<div class="section"><div class="sec-title">${sec.icon} ${sec.title}</div></div>`);
+    if (sec.title === "Nettoyage") s.appendChild(noiseCard());
     for (const sl of sec.sliders) {
       if (sl.advanced && !advanced) continue;
       const v = p[sl.key];
@@ -600,8 +602,9 @@ function renderPanel() {
         val.textContent = sl.fmt(nv);
         paint();
         drawEq($<HTMLCanvasElement>("#eq"), project.params);
-        sendParams(true);
+        if (!sl.heavy) sendParams(true);
       };
+      if (sl.heavy) input.onchange = () => sendParams(true);
       input.ondblclick = () => toast(sl.help);
       s.appendChild(row);
     }
@@ -609,6 +612,49 @@ function renderPanel() {
   }
   requestAnimationFrame(() => drawEq($<HTMLCanvasElement>("#eq"), project.params));
   updatePanelInfo();
+}
+
+/** "Empreinte du bruit" card: learn the room noise on a selection, like FL Studio / Audacity. */
+function noiseCard(): HTMLElement {
+  const n = project.noise;
+  const status = !n
+    ? "Pas encore d'empreinte."
+    : n.manual
+      ? `Empreinte apprise sur ta sélection (${n.seconds.toFixed(1)} s).`
+      : `Empreinte automatique (pauses, ${n.seconds.toFixed(1)} s).`;
+  const card = h(`<div class="noise-card">
+    <div class="noise-title">🎯 Empreinte du bruit</div>
+    <div class="noise-sub">${status}${n && !n.applied ? " <b>Pas encore appliquée.</b>" : ""}</div>
+    <div class="noise-tip">Sélectionne 1 à 2 s où tu ne parles pas (juste le bruit de la pièce), puis clique :</div>
+    <div class="noise-btns">
+      <button class="btn small" id="nr-learn">Apprendre le bruit (sélection)</button>
+      ${n && !n.applied ? `<button class="btn ghost small" id="nr-apply">Appliquer</button>` : n?.manual ? `<button class="btn ghost small" id="nr-auto">Revenir à l'auto</button>` : ""}
+    </div>
+  </div>`);
+  $("#nr-learn", card).onclick = learnNoise;
+  const ap = card.querySelector<HTMLButtonElement>("#nr-apply");
+  if (ap) ap.onclick = () => safe(call("apply_nr"));
+  const au = card.querySelector<HTMLButtonElement>("#nr-auto");
+  if (au) au.onclick = () => safe(call("learn_noise", { start: null, end: null }).then((m) => toast(m as string)));
+  updateNoiseButton(card);
+  return card;
+}
+
+function updateNoiseButton(root: ParentNode = document) {
+  const b = root.querySelector<HTMLButtonElement>("#nr-learn");
+  if (!b) return;
+  const s = wave?.sel;
+  const ok = !!s && s.b - s.a >= 0.3 * SR;
+  b.disabled = !ok;
+  b.title = ok ? "Analyse ce passage comme « bruit seul », puis le retire de tout l'enregistrement." : "Sélectionne d'abord au moins 0,3 s sans voix.";
+}
+
+async function learnNoise() {
+  const s = wave.sel;
+  if (!s) return toast("Sélectionne d'abord un passage sans voix.", "error");
+  if (busy || recording) return toast("Patiente : une opération est en cours.", "error");
+  const msg = await safe(call<string>("learn_noise", { start: Math.round(s.a), end: Math.round(s.b) }));
+  if (msg) toast(msg);
 }
 
 function updatePanelInfo() {

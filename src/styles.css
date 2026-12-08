@@ -1004,3 +1004,16 @@ body.busy .rec-btn {
   border-radius: 5px;
   border: 2px solid var(--bg2);
 }
+
+.noise-card {
+  margin: 6px 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(120, 160, 255, 0.07);
+  border: 1px solid rgba(120, 160, 255, 0.22);
+}
+.noise-title { font-weight: 600; margin-bottom: 3px; }
+.noise-sub { font-size: 12px; opacity: 0.85; }
+.noise-sub b { color: #ffb86b; font-weight: 600; }
+.noise-tip { font-size: 12px; opacity: 0.6; margin: 6px 0; }
+.noise-btns { display: flex; gap: 6px; flex-wrap: wrap; }

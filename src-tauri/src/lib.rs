@@ -104,6 +104,31 @@ impl App {
     }
 }
 
+/// Bring the noise-print files of every source up to date (heavy part runs
+/// without the project lock). Re-measures the voice afterwards.
+fn sync_nr(proj: &Arc<RwLock<Option<Project>>>, live: &Live, prog: &mut dyn FnMut(&str, f32)) -> Result<(), String> {
+    let plan = {
+        let g = proj.read();
+        g.as_ref().ok_or("aucun projet")?.nr_plan()
+    };
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let built = plan.run(prog).map_err(err)?;
+    let mut g = proj.write();
+    let p = g.as_mut().ok_or("projet fermé")?;
+    p.replace_sources(built);
+    prog("Analyse de la voix", 0.98);
+    p.after_nr();
+    p.save().map_err(err)?;
+    p.cleanup_files();
+    live.update(|c| {
+        c.params = p.params.clone();
+        c.analysis = p.report.analysis.clone();
+    });
+    Ok(())
+}
+
 // ---------------------------------------------------------------- projects
 
 #[derive(Serialize)]
@@ -211,6 +236,14 @@ struct ProjectView {
     can_undo: bool,
     can_redo: bool,
     revision: u64,
+    noise: Option<NoiseInfo>,
+}
+
+#[derive(Serialize)]
+struct NoiseInfo {
+    seconds: f32,
+    manual: bool,
+    applied: bool,
 }
 
 fn project_view(app: &App) -> R<ProjectView> {
@@ -231,6 +264,7 @@ fn project_view(app: &App) -> R<ProjectView> {
         can_undo: p.can_undo(),
         can_redo: p.can_redo(),
         revision: app.revision.load(Ordering::Relaxed),
+        noise: p.noise_profile.as_ref().map(|n| NoiseInfo { seconds: n.seconds, manual: n.manual, applied: p.nr_plan().is_empty() }),
     })
 }
 
@@ -341,6 +375,7 @@ fn record_stop(app: State<App>) -> R<()> {
             });
         }
         let _ = std::fs::remove_file(&take.path);
+        sync_nr(&proj, &live, prog)?;
         sched.schedule(0);
         Ok(format!("Prise ajoutée ({secs:.1} s), nettoyée et analysée."))
     })
@@ -482,9 +517,11 @@ fn set_bypass(app: State<App>, bypass: bool) {
 
 #[tauri::command]
 fn set_params(app: State<App>, params: Params, manual: bool) -> R<()> {
+    let nr_changed;
     {
         let mut g = app.project.write();
         let p = g.as_mut().ok_or("aucun projet")?;
+        nr_changed = p.params.nr_db != params.nr_db || p.params.nr_sens != params.nr_sens;
         p.params = params;
         if manual {
             p.auto_enabled = false;
@@ -493,7 +530,64 @@ fn set_params(app: State<App>, params: Params, manual: bool) -> R<()> {
         p.save().map_err(err)?;
         app.sync_live(p);
     }
-    app.schedule_gains(350);
+    if nr_changed {
+        start_nr_job(&app, "Mise à jour du retrait de bruit.")?;
+    } else {
+        app.schedule_gains(350);
+    }
+    app.bump();
+    Ok(())
+}
+
+fn start_nr_job(app: &App, done: &'static str) -> R<()> {
+    let (proj, live) = (app.project.clone(), app.live.clone());
+    let sched = GainsScheduler::from(app);
+    app.run_job("Retrait du bruit de fond", move |prog| {
+        sync_nr(&proj, &live, prog)?;
+        sched.schedule(0);
+        Ok(done.into())
+    })
+}
+
+/// Learn the room noise on [start, end) (a passage without voice), or
+/// automatically on the pauses when no range is given, then remove it.
+#[tauri::command]
+fn learn_noise(app: State<App>, start: Option<usize>, end: Option<usize>) -> R<String> {
+    app.stop_player();
+    let range = match (start, end) {
+        (Some(a), Some(b)) if b > a => Some((a, b)),
+        _ => None,
+    };
+    if let Some((a, b)) = range {
+        if b - a < SR as usize * 3 / 10 {
+            return Err("Sélectionne au moins 0,3 s de bruit seul (un passage où tu ne parles pas).".into());
+        }
+    }
+    let msg = {
+        let mut g = app.project.write();
+        let p = g.as_mut().ok_or("aucun projet")?;
+        if !p.learn_noise(range) {
+            return Err("Impossible d'apprendre le bruit ici (passage trop court ou silencieux).".into());
+        }
+        p.save().map_err(err)?;
+        let secs = p.noise_profile.as_ref().map(|n| n.seconds).unwrap_or(0.0);
+        if range.is_some() {
+            format!("Bruit appris sur ta sélection ({secs:.1} s). Retrait en cours…")
+        } else {
+            format!("Bruit appris automatiquement sur les pauses ({secs:.1} s).")
+        }
+    };
+    app.sync_live(app.project.read().as_ref().unwrap());
+    start_nr_job(&app, "Bruit de fond retiré ✔")?;
+    app.bump();
+    Ok(msg)
+}
+
+/// Re-apply the noise print (after a failed or interrupted update).
+#[tauri::command]
+fn apply_nr(app: State<App>) -> R<()> {
+    app.stop_player();
+    start_nr_job(&app, "Bruit de fond retiré ✔")?;
     app.bump();
     Ok(())
 }
@@ -517,6 +611,7 @@ fn run_auto(app: State<App>) -> R<()> {
             c.analysis = p.report.analysis.clone();
         });
         drop(g);
+        sync_nr(&proj, &live, prog)?;
         sched.schedule(0);
         Ok("Réglages automatiques appliqués.".into())
     })
@@ -614,6 +709,7 @@ fn import_audio(app: State<App>, path: String, at: usize) -> R<()> {
             c.analysis = p.report.analysis.clone();
         });
         drop(g);
+        sync_nr(&proj, &live, prog)?;
         sched.schedule(0);
         Ok(format!("Fichier importé ({secs:.1} s)."))
     })
@@ -725,6 +821,8 @@ pub fn run() {
             set_bypass,
             set_params,
             run_auto,
+            learn_noise,
+            apply_nr,
             delete_range,
             crop,
             undo,

@@ -90,12 +90,13 @@ pub fn analyze(tl: &Timeline) -> Report {
     let stride = (total / FRAME / 1500).max(1); // at most ~1500 frames kept
 
     let mut raw = vec![0f32; FRAME];
+    let mut dry = vec![0f32; FRAME];
     let mut clean = vec![0f32; FRAME];
     let mut hist: Vec<f32> = Vec::new(); // previous frames for a 4096 window
     let mut pos = 0;
     let mut idx = 0usize;
     while pos + FRAME <= total {
-        tl.render(pos, &mut raw, &mut clean);
+        tl.render3(pos, Some(&mut raw), &mut dry, &mut clean);
         for v in &raw {
             peak = peak.max(v.abs());
         }
@@ -184,7 +185,13 @@ pub fn analyze(tl: &Timeline) -> Report {
 /// Derive the "Auto" settings from the analysis (keeps the loudness target).
 pub fn auto_params(rep: &Report, current: &Params) -> Params {
     let a = &rep.analysis;
-    let mut p = Params { target_lufs: current.target_lufs, ceiling_db: current.ceiling_db, ..Params::default() };
+    let mut p = Params {
+        target_lufs: current.target_lufs,
+        ceiling_db: current.ceiling_db,
+        nr_db: current.nr_db,
+        nr_sens: current.nr_sens,
+        ..Params::default()
+    };
     // High-pass just below the voice's fundamental.
     p.hpf_hz = if a.f0_hz > 0.0 { (a.f0_hz * 0.55).clamp(60.0, 100.0) } else { 80.0 };
     // Noise reduction scaled by the signal-to-noise ratio.

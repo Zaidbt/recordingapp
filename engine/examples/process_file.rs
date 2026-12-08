@@ -50,8 +50,18 @@ fn main() -> anyhow::Result<()> {
     p.auto();
     println!("analysis: {:.2?}  {:#?}", t1.elapsed(), p.report);
     println!("auto params: {:#?}", p.params);
+    if std::env::var("NO_NR").is_err() {
+        let t = Instant::now();
+        let plan = p.nr_plan();
+        let built = plan.run(&mut |_, _| {})?;
+        p.replace_sources(built);
+        p.after_nr();
+        println!("noise print: -{:.1} dB / sens {} ({:.2?})", p.params.nr_db, p.params.nr_sens, t.elapsed());
+    } else {
+        p.params.nr_db = 0.0;
+    }
     let before = p.len();
-    let (n, secs) = p.shorten_silences(0.8, 0.45, -32.0);
+    let (n, secs) = if std::env::var("KEEP_PAUSES").is_ok() { (0, 0.0) } else { p.shorten_silences(0.8, 0.45, -32.0) };
     println!("pauses shortened: {n}, removed {secs:.2} s ({:.1} -> {:.1} s)", before as f32 / 48e3, p.len() as f32 / 48e3);
 
     let t2 = Instant::now();
@@ -81,6 +91,10 @@ fn main() -> anyhow::Result<()> {
             pct(db.clone(), 0.75),
             pct(db.clone(), 0.75) - pct(db, 0.08)
         );
+        // First 3 s are room noise only (test files start with a pause).
+        let seg = &x[24000..48000 * 3 - 24000];
+        let nl = 10.0 * (seg.iter().map(|v| v * v).sum::<f32>() / seg.len() as f32 + 1e-12).log10();
+        println!("{:>18}  room noise alone (0.5-2.5 s): {nl:.1} dB", "");
     }
     let _ = project::SR;
     std::fs::remove_dir_all(&dir).ok();

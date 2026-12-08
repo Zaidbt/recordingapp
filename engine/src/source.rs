@@ -19,12 +19,22 @@ pub struct SourceMeta {
     pub len: usize,
     pub raw_file: String,
     pub clean_file: String,
+    /// Noise-print version of the raw audio and its AI-denoised version
+    /// (present when noise-print reduction is on).
+    #[serde(default)]
+    pub nr_file: Option<String>,
+    #[serde(default)]
+    pub nr_clean_file: Option<String>,
+    /// Settings the noise-print files were made with.
+    #[serde(default)]
+    pub nr_key: Option<String>,
 }
 
 pub struct Source {
     pub meta: SourceMeta,
     raw: Mmap,
     clean: Mmap,
+    nr: Option<(Mmap, Mmap)>,
     /// min/max of the raw signal per PEAK_BLOCK samples.
     pub peaks: Vec<[f32; 2]>,
 }
@@ -39,8 +49,24 @@ impl Source {
     pub fn open(dir: &Path, meta: SourceMeta) -> Result<Self> {
         let raw = map(&dir.join(&meta.raw_file))?;
         let clean = map(&dir.join(&meta.clean_file))?;
-        let mut s = Self { meta, raw, clean, peaks: Vec::new() };
-        let n = s.raw().len().min(s.clean().len());
+        let nr = match (&meta.nr_file, &meta.nr_clean_file) {
+            (Some(a), Some(b)) => match (map(&dir.join(a)), map(&dir.join(b))) {
+                (Ok(x), Ok(y)) => Some((x, y)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut meta = meta;
+        if nr.is_none() {
+            meta.nr_file = None;
+            meta.nr_clean_file = None;
+            meta.nr_key = None;
+        }
+        let mut s = Self { meta, raw, clean, nr, peaks: Vec::new() };
+        let mut n = s.raw().len().min(s.clean().len());
+        if s.nr.is_some() {
+            n = n.min(s.dry().len()).min(s.wet().len());
+        }
         s.meta.len = n;
         s.peaks = compute_peaks(&s.raw()[..n]);
         Ok(s)
@@ -54,6 +80,33 @@ impl Source {
     #[inline]
     pub fn clean(&self) -> &[f32] {
         bytemuck::cast_slice(&self.clean[..self.clean.len() / 4 * 4])
+    }
+
+    /// Signal fed to the chain: noise-print cleaned if available, else raw.
+    #[inline]
+    pub fn dry(&self) -> &[f32] {
+        match &self.nr {
+            Some((d, _)) => bytemuck::cast_slice(&d[..d.len() / 4 * 4]),
+            None => self.raw(),
+        }
+    }
+
+    /// AI-denoised version of `dry()`.
+    #[inline]
+    pub fn wet(&self) -> &[f32] {
+        match &self.nr {
+            Some((_, w)) => bytemuck::cast_slice(&w[..w.len() / 4 * 4]),
+            None => self.clean(),
+        }
+    }
+
+    /// All files this source uses (for cleaning up unused ones).
+    pub fn files(&self) -> Vec<String> {
+        let m = &self.meta;
+        let mut v = vec![m.raw_file.clone(), m.clean_file.clone()];
+        v.extend(m.nr_file.clone());
+        v.extend(m.nr_clean_file.clone());
+        v
     }
 
     pub fn len(&self) -> usize {

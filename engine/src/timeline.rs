@@ -96,13 +96,31 @@ impl Timeline {
         self.offsets.partition_point(|&o| o <= t).saturating_sub(1).min(self.clips.len().saturating_sub(1))
     }
 
-    /// Fill `raw` / `clean` from position `start`. Returns the number of samples written.
-    pub fn render(&self, start: usize, raw: &mut [f32], clean: &mut [f32]) -> usize {
+    /// Fill `dry` / `wet` (signal for the chain and its AI-denoised version)
+    /// from position `start`. Returns the number of samples written.
+    pub fn render(&self, start: usize, dry: &mut [f32], wet: &mut [f32]) -> usize {
+        self.render3(start, None, dry, wet)
+    }
+
+    /// Like `render`, plus the untouched original recording in `orig`.
+    pub fn render3(&self, start: usize, orig: Option<&mut [f32]>, raw: &mut [f32], clean: &mut [f32]) -> usize {
+        self.render_with(start, orig, raw, clean, false)
+    }
+
+    /// The original recording and its AI-denoised version, before any noise print.
+    pub fn render_base(&self, start: usize, raw: &mut [f32], clean: &mut [f32]) -> usize {
+        self.render_with(start, None, raw, clean, true)
+    }
+
+    fn render_with(&self, start: usize, mut orig: Option<&mut [f32]>, raw: &mut [f32], clean: &mut [f32], base: bool) -> usize {
         let total = self.len();
         if start >= total {
             return 0;
         }
-        let n = raw.len().min(clean.len()).min(total - start);
+        let mut n = raw.len().min(clean.len()).min(total - start);
+        if let Some(o) = orig.as_deref() {
+            n = n.min(o.len());
+        }
         let mut ci = self.locate(start);
         let mut t = start;
         let mut w = 0;
@@ -113,7 +131,7 @@ impl Timeline {
             let in_clip = t - off;
             let take = (clen - in_clip).min(n - w);
             let src = &self.sources[&c.source];
-            let (sr, sc) = (src.raw(), src.clean());
+            let (sr, sc, so) = if base { (src.raw(), src.clean(), src.raw()) } else { (src.dry(), src.wet(), src.raw()) };
             let fade_in = ci == 0 || !contiguous(&self.clips[ci - 1], &c);
             let fade_out = ci + 1 == self.clips.len() || !contiguous(&c, &self.clips[ci + 1]);
             let f = FADE.min(clen / 2).max(1);
@@ -129,6 +147,9 @@ impl Timeline {
                 }
                 raw[w + k] = sr[s] * g;
                 clean[w + k] = sc[s] * g;
+                if let Some(o) = orig.as_deref_mut() {
+                    o[w + k] = so[s] * g;
+                }
             }
             w += take;
             t += take;
