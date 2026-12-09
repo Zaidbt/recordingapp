@@ -16,6 +16,9 @@ fn main() -> anyhow::Result<()> {
     p.learn_noise(Some(((f(3) * 48000.0) as usize, (f(4) * 48000.0) as usize)));
     p.params.nr_db = f(5);
     p.params.nr_sens = f(6);
+    if a.len() > 7 {
+        p.params.pro_db = f(7);
+    }
     p.nr_locked = true;
     let built = p.nr_plan().run(&mut |_, _| {})?;
     p.replace_sources(built);

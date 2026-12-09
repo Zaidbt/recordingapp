@@ -578,7 +578,7 @@ fn set_params(app: State<App>, params: Params, manual: bool) -> R<()> {
     {
         let mut g = app.project.write();
         let p = g.as_mut().ok_or("aucun projet")?;
-        let dc_changed = p.params.declick != params.declick;
+        let dc_changed = p.params.declick != params.declick || p.params.pro_db != params.pro_db;
         let print_changed = p.params.nr_db != params.nr_db || p.params.nr_sens != params.nr_sens;
         if print_changed && manual {
             p.nr_locked = true;

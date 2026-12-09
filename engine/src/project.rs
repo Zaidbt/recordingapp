@@ -187,11 +187,17 @@ impl Project {
             _ => None,
         };
         let dc = (self.params.declick > 0.05).then(|| format!("{:.1}", self.params.declick));
-        if nr.is_none() && dc.is_none() {
+        let pro = (self.params.pro_db > 0.5).then(|| format!("{:.0}", self.params.pro_db));
+        if nr.is_none() && dc.is_none() && pro.is_none() {
             return None;
         }
         // "v5": algorithm version (a new one rebuilds the files).
-        Some(format!("v5_nr{}_dc{}", nr.unwrap_or_else(|| "off".into()), dc.unwrap_or_else(|| "off".into())))
+        Some(format!(
+            "v5_nr{}_dc{}_pro{}",
+            nr.unwrap_or_else(|| "off".into()),
+            dc.unwrap_or_else(|| "off".into()),
+            pro.unwrap_or_else(|| "off".into())
+        ))
     }
 
     /// Learn the noise print: on [a, b) if given, else automatically on the pauses.
@@ -223,6 +229,7 @@ impl Project {
             key,
             profile: if self.params.nr_db > 0.05 { self.noise_profile.clone() } else { None },
             declick: self.params.declick,
+            pro_db: self.params.pro_db,
             nr_db: self.params.nr_db,
             sens: self.params.nr_sens,
             todo,
@@ -843,6 +850,7 @@ pub struct NrPlan {
     pub nr_db: f32,
     pub sens: f32,
     pub declick: f32,
+    pub pro_db: f32,
     pub todo: Vec<Arc<Source>>,
 }
 
@@ -877,7 +885,26 @@ impl NrPlan {
                     // 2. Noise print (AI denoise already ran on the raw take: the
                     //    print removes what is left, from both signals).
                     let thr = self.profile.as_ref().map(|p| (p.thresholds(false, self.sens), p.thresholds(true, self.sens)));
-                    for (k, (input, file)) in [(src.raw(), &nr_file), (src.clean(), &nr_clean_file)].into_iter().enumerate() {
+                    // 3. "IA pro": the cleaned signal is DeepFilterNet's, from
+                    //    the original take (the print is learned on RNNoise's).
+                    let pro = if self.pro_db > 0.5 {
+                        let mut v = src.raw().to_vec();
+                        declick::repair(&mut v, &clicks);
+                        Some(crate::dfn::enhance(&v, self.pro_db, &mut |f| progress("Nettoyage IA pro", base + 0.5 * f / n))?)
+                    } else {
+                        None
+                    };
+                    //    It replaces both signals: any raw left in the mix
+                    //    would bring the noise back.
+                    let (dry_in, wet_in): (&[f32], &[f32]) = match &pro {
+                        Some(v) => (v, v),
+                        None => (src.raw(), src.clean()),
+                    };
+                    for (k, (input, file)) in [(dry_in, &nr_file), (wet_in, &nr_clean_file)].into_iter().enumerate() {
+                        // Its residual noise is close to RNNoise's: the print
+                        // learned on the AI signal still fits, on top.
+                        let wet_thr = pro.is_some() || k == 1;
+                        let clicks: &[declick::Click] = if pro.is_some() { &[] } else { &clicks };
                         let fixed;
                         let x: &[f32] = if clicks.is_empty() {
                             input
@@ -890,7 +917,7 @@ impl NrPlan {
                         let mut w = F32Writer::create(&self.audio_dir.join(file))?;
                         match &thr {
                             Some(t) => {
-                                let th = if k == 0 { &t.0 } else { &t.1 };
+                                let th = if wet_thr { &t.1 } else { &t.0 };
                                 noiseprint::reduce(x, th, self.nr_db, &mut w, &mut |f| {
                                     progress("Retrait du bruit de fond (empreinte)", base + (0.1 + 0.45 * (k as f32 + f)) / n)
                                 })?;
@@ -921,9 +948,6 @@ impl NrPlan {
     }
 }
 
-/// Render a voice effect on the timeline range [a, b), plus its tail mixed
-/// over what follows. Returns (end of the replaced range, new audio).
-/// Works on the cleaned voice (AI denoise + noise print already applied).
 /// Manual click repair of [a, b): the repaired cleaned audio of the selection.
 pub fn render_click_repair(tl: &Timeline, a: usize, b: usize) -> (usize, Vec<f32>) {
     let b = b.min(tl.len());
@@ -938,6 +962,9 @@ pub fn render_click_repair(tl: &Timeline, a: usize, b: usize) -> (usize, Vec<f32
     (clicks.len(), wet[a - s..b - s].to_vec())
 }
 
+/// Render a voice effect on the timeline range [a, b), plus its tail mixed
+/// over what follows. Returns (end of the replaced range, new audio).
+/// Works on the cleaned voice (AI denoise + noise print already applied).
 pub fn render_effect(tl: &Timeline, a: usize, b: usize, fx: crate::fx::Effect) -> (usize, Vec<f32>) {
     let len = tl.len();
     let b = b.min(len);

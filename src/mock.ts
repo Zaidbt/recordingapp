@@ -23,6 +23,7 @@ const params: Params = {
   nr_db: 14,
   nr_sens: 6,
   declick: 5,
+  pro_db: 0,
   breath_db: 8,
   gate_rel_db: -32,
   eq_low: -1,

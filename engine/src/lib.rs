@@ -8,6 +8,7 @@ pub mod analysis;
 pub mod breath;
 pub mod chain;
 pub mod declick;
+pub mod dfn;
 pub mod denoise;
 pub mod dsp;
 pub mod fx;

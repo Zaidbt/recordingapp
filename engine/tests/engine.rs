@@ -416,3 +416,28 @@ fn mouth_clicks_are_repaired_in_the_cleaned_files() {
     }
     assert!(marks.len() <= 6, "few false alarms on the fake voice: {}", marks.len());
 }
+
+#[test]
+fn ia_pro_cleans_the_wet_signal_and_stays_aligned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::create(dir.path(), "test").unwrap();
+    let take = dir.path().join("take.f32");
+    let mut w = F32Writer::create(&take).unwrap();
+    w.write(&fake_voice_noise(6.0, 48_000, 0.01)).unwrap();
+    w.finish().unwrap();
+    let id = p.reserve_id();
+    let src = prepare_source(&p.audio_dir(), id, "take", &take, 48_000, &mut |_, _| {}).unwrap();
+    p.add_source(src, 0, false);
+    p.params.declick = 0.0;
+    p.params.pro_db = 40.0;
+    let plan = p.nr_plan();
+    assert!(!plan.is_empty());
+    let built = plan.run(&mut |_, _| {}).unwrap();
+    p.replace_sources(built);
+    let s = p.timeline.sources.get(&id).unwrap().clone();
+    assert_eq!(s.wet().len(), s.raw().len());
+    let sr = 48_000usize;
+    let pause = (sr * 28 / 10, sr * 39 / 10);
+    let drop = level_db(&s.raw()[pause.0..pause.1]) - level_db(&s.wet()[pause.0..pause.1]);
+    assert!(drop > 15.0, "pause noise only lowered by {drop:.1} dB");
+}

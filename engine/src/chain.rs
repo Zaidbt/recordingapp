@@ -27,6 +27,8 @@ pub struct Params {
     pub nr_sens: f32,
     /// Mouth-click removal sensitivity (0 = off, 1..10).
     pub declick: f32,
+    /// "IA pro" (DeepFilterNet) noise removal limit (dB, 0 = off, 40 = max).
+    pub pro_db: f32,
     /// How much breaths / room tone between phrases are lowered (dB, 0 = off).
     pub breath_db: f32,
     /// Expander threshold relative to the voice level (dB, negative).
@@ -60,6 +62,7 @@ impl Default for Params {
             nr_db: 0.0,
             nr_sens: 6.0,
             declick: 5.0,
+            pro_db: 0.0,
             breath_db: 8.0,
             gate_rel_db: -30.0,
             eq_low: 0.0,

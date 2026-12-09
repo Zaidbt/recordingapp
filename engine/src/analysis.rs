@@ -191,6 +191,7 @@ pub fn auto_params(rep: &Report, current: &Params) -> Params {
         nr_db: current.nr_db,
         nr_sens: current.nr_sens,
         declick: current.declick,
+        pro_db: current.pro_db,
         ..Params::default()
     };
     // High-pass just below the voice's fundamental.

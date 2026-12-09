@@ -36,6 +36,7 @@ export interface Params {
   nr_db: number;
   nr_sens: number;
   declick: number;
+  pro_db: number;
   breath_db: number;
   gate_rel_db: number;
   eq_low: number;
